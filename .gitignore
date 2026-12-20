@@ -218,3 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 本地运行数据：SQLite 数据库、核对日志与本地签名密钥
+/data/
+
+# ABE 演示环境：由 scripts/prepare_abe_demo.py 生成，含演示密钥/数据库/密文包，默认不纳入源码仓库
+/demo-data/

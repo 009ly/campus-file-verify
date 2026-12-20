@@ -1,0 +1,435 @@
+"""Tkinter 界面的轻量冒烟测试（无图形环境时自动跳过）。"""
+
+from __future__ import annotations
+
+import time
+import tkinter as tk
+from pathlib import Path
+
+import pytest
+
+from campus_file_verify.bootstrap import Application, build_application
+from campus_file_verify.config import AppPaths
+from campus_file_verify.abe.service import DistributionListing, PackageInfo
+from campus_file_verify.ui import abe_window as abe_window_module
+from campus_file_verify.ui import theme
+from campus_file_verify.ui.abe_window import AbeWindow
+from campus_file_verify.ui.dialogs import HistoryDialog, RegistrationDetailDialog
+from campus_file_verify.ui.main_window import MainWindow
+
+
+@pytest.fixture(scope="module")
+def tk_session():
+    """整个测试模块只创建一个 Tk 根，避免反复初始化 Tcl 解释器。
+
+    应用本身只创建一个根窗口；部分 Windows Tcl/Tk 安装在同进程内销毁后
+    再次初始化时会报告主题文件缺失，因此在测试中复用同一个根窗口。
+    """
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:  # 无显示器/未安装 Tk 的 CI 环境
+        pytest.skip(f"Tk 不可用：{exc}")
+    root.withdraw()
+    try:
+        yield root
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+@pytest.fixture
+def tk_root(tk_session: tk.Tk):
+    yield tk_session
+    for child in list(tk_session.winfo_children()):
+        child.destroy()
+    tk_session.update_idletasks()
+
+
+def test_main_window_lists_records_and_displays_results(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    tk_root.update_idletasks()
+
+    assert window.tree.get_children() == (str(record.id),)
+    window.tree.selection_set(str(record.id))
+    window._on_tree_select()
+    assert "已选择登记编号" in window.selection_var.get()
+
+    outcome = application.verification_service.verify(record.id)
+    window._display_outcome(outcome)
+    tk_root.update_idletasks()
+
+    assert window.content_var.get() == "一致"
+    assert window.signature_var.get() == "通过"
+    assert "签名验证通过" in window.message_var.get()
+    assert window.meta_var.get().startswith("核对时间：")
+
+
+def test_history_and_detail_dialogs_open(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    application.verification_service.verify(record.id)
+    MainWindow(tk_root, application)
+
+    HistoryDialog(tk_root, application.database, record)
+    RegistrationDetailDialog(tk_root, application.database, record)
+    tk_root.update_idletasks()
+
+    toplevels = [
+        child for child in tk_root.winfo_children() if isinstance(child, tk.Toplevel)
+    ]
+    assert len(toplevels) == 2
+    for toplevel in toplevels:
+        toplevel.destroy()
+
+
+def test_main_window_opens_abe_window_with_four_tabs(
+    application: Application,
+    tk_root: tk.Tk,
+) -> None:
+    window = MainWindow(tk_root, application)
+    window._open_abe()
+    tk_root.update_idletasks()
+
+    assert window._abe_window is not None
+    abe_top = window._abe_window.top
+    assert abe_top.winfo_exists()
+    tabs = window._abe_window.notebook.tabs()
+    assert len(tabs) == 4
+    labels = [window._abe_window.notebook.tab(tab, "text") for tab in tabs]
+    assert labels == ["属性权威", "加密发布", "领取解密", "设置/帮助"]
+    window._abe_window._on_close()
+    tk_root.update()
+    assert window._abe_window is None
+    assert window.root.winfo_exists()
+
+
+def test_abe_initialized_window_builds_controls_and_public_list_columns(
+    application: Application,
+    tk_root: tk.Tk,
+) -> None:
+    theme.setup_styles(tk_root)
+    application.abe.authority.initialize("管理员口令")
+    window = AbeWindow(tk_root, application.abe)
+    tk_root.update_idletasks()
+
+    assert window._system_exists is True
+    assert window._public_context is not None
+    assert window.system_state_var.get() == "已初始化"
+    assert len(window._sender_condition_vars) == 4
+    assert len(window._recipient_attribute_vars) == 4
+    assert window.init_button.instate(["disabled"])
+    assert not window.sender_publish_button.instate(["disabled"])
+
+    package = PackageInfo(
+        path=Path("demo.cfvabe"),
+        package_id="12" * 16,
+        file_name="定稿.txt",
+        required_attribute_names=("学院",),
+        schema_version=1,
+        params_id="64" * 32,
+    )
+    window._display_packages(
+        DistributionListing(packages=(package,), skipped_count=0)
+    )
+    assert window.package_tree["columns"] == (
+        "package_id",
+        "file_name",
+        "required_names",
+    )
+    values = window.package_tree.item("0", "values")
+    assert values == ("12" * 16, "定稿.txt", "学院")
+    assert "JNU" not in "".join(str(value) for value in values)
+    assert window.recipient_decrypt_button.instate(["disabled"])
+    window.top.destroy()
+
+
+def test_abe_window_public_only_sender_mode(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+) -> None:
+    application.abe.authority.initialize("管理员口令")
+    share = tmp_path / "share"
+    share.mkdir()
+    pk_file = share / "pk.json"
+    schema_file = share / "schema.json"
+    application.abe.authority.export_public_key(pk_file)
+    application.abe.authority.export_schema(schema_file)
+
+    sender_paths = AppPaths(
+        tmp_path / "sender-data",
+        distribution_dir=tmp_path / "dist",
+    )
+    sender_paths.distribution_dir.mkdir(parents=True)
+    sender_app = build_application(sender_paths)
+    sender_app.abe.authority.import_public_parameters(pk_file, schema_file)
+
+    window = AbeWindow(tk_root, sender_app.abe)
+    tk_root.update_idletasks()
+    assert window._system_exists is False
+    assert window._public_context is not None
+    assert window.system_state_var.get() == "仅公开参数（发送者模式）"
+    assert window.init_button.instate(["disabled"])
+    assert window.import_public_button.instate(["!disabled"])
+    assert window.issue_button.instate(["disabled"])
+    assert window.sender_publish_button.instate(["!disabled"])
+    assert window._recipient_attribute_vars == []
+    assert len(window._sender_condition_vars) == 4
+    assert not sender_paths.abe_msk_path.exists()
+    window.top.destroy()
+
+
+def test_abe_window_imports_public_parameters_for_sender_mode(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    application.abe.authority.initialize("管理员口令")
+    share = tmp_path / "share"
+    share.mkdir()
+    pk_file = share / "pk.json"
+    schema_file = share / "schema.json"
+    application.abe.authority.export_public_key(pk_file)
+    application.abe.authority.export_schema(schema_file)
+
+    sender_paths = AppPaths(
+        tmp_path / "sender-data",
+        distribution_dir=tmp_path / "dist",
+    )
+    sender_paths.distribution_dir.mkdir(parents=True)
+    sender_app = build_application(sender_paths)
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showerror",
+        lambda title, message, **kwargs: errors.append((title, message)),
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "askyesno",
+        lambda *args, **kwargs: True,
+    )
+    answers = iter([str(pk_file), str(schema_file)])
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "askopenfilename",
+        lambda **kwargs: next(answers),
+    )
+
+    window = AbeWindow(tk_root, sender_app.abe)
+    assert window._public_context is None
+    window._import_public_parameters()
+    _wait_abe_idle(tk_root, window)
+    assert window._public_context is not None
+    assert window._system_exists is False
+    assert window.system_state_var.get() == "仅公开参数（发送者模式）"
+    assert window.init_button.instate(["disabled"])
+    assert window.import_public_button.instate(["!disabled"])
+    assert window.sender_publish_button.instate(["!disabled"])
+    assert not sender_paths.abe_msk_path.exists()
+    assert not errors, errors
+    window.top.destroy()
+
+
+def test_abe_window_failure_resets_busy_and_controls(
+    application: Application,
+    tk_root: tk.Tk,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showerror",
+        lambda title, message, **kwargs: errors.append((title, message)),
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: None,
+    )
+    window = AbeWindow(tk_root, application.abe)
+    assert window._busy is False
+    assert window.init_button.instate(["!disabled"])
+
+    def failing_task(_progress):
+        raise abe_window_module.AppError("模拟失败")
+
+    called: list[object] = []
+    window._run_operation("失败测试", failing_task, called.append)
+    _wait_abe_idle(tk_root, window)
+    assert not called
+    assert window._busy is False
+    assert window.status_var.get() == "操作失败"
+    assert window.progress_bar.cget("value") == 0
+    assert window.init_button.instate(["!disabled"])
+    assert window.recipient_refresh_button.instate(["!disabled"])
+    assert any("模拟失败" in message for _title, message in errors)
+    window.top.destroy()
+
+
+def _wait_abe_idle(root: tk.Tk, window: AbeWindow, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while window._busy and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.01)
+    assert not window._busy, f"ABE 后台操作超时：{window.status_var.get()}"
+    root.update()
+
+
+def test_abe_window_full_background_workflow(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """直接通过窗口控件完成初始化→签发→发布→列表→领取，验证线程与回调接线。"""
+    distribution = application.paths.distribution_dir
+    distribution.mkdir(parents=True, exist_ok=True)
+    source = tmp_path / "定稿.txt"
+    source.write_bytes("界面完整流程内容\n".encode("utf-8"))
+    key_file = tmp_path / "A.cfvakey"
+    output = tmp_path / "received.txt"
+    exported_package = tmp_path / "exported.cfvabe"
+    second_distribution = tmp_path / "dist-imported"
+    second_distribution.mkdir()
+
+    errors: list[tuple[str, str]] = []
+    infos: list[tuple[str, str]] = []
+
+    def fake_showinfo(title: str, message: str, **kwargs) -> None:
+        infos.append((title, message))
+
+    def fake_showerror(title: str, message: str, **kwargs) -> None:
+        errors.append((title, message))
+
+    monkeypatch.setattr(abe_window_module.messagebox, "showinfo", fake_showinfo)
+    monkeypatch.setattr(abe_window_module.messagebox, "showerror", fake_showerror)
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "askyesno",
+        lambda *args, **kwargs: True,
+    )
+    def fake_ask_save(**kwargs) -> str:
+        title = str(kwargs.get("title", ""))
+        if "密钥" in title:
+            return str(key_file)
+        if "导出所选密文包" in title:
+            return str(exported_package)
+        return str(output)
+
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "asksaveasfilename",
+        fake_ask_save,
+    )
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "askdirectory",
+        lambda **kwargs: str(second_distribution),
+    )
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "askopenfilenames",
+        lambda **kwargs: (str(exported_package),),
+    )
+
+    window = AbeWindow(tk_root, application.abe)
+    window.admin_password_var.set("界面管理员口令")
+    window._initialize_system()
+    _wait_abe_idle(tk_root, window)
+    assert window._system_exists
+    assert window._public_context is not None
+
+    expected = {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "研究生",
+        "专业": "密码学",
+    }
+    window.recipient_id_var.set("A")
+    window.export_password_var.set("A-界面口令")
+    for name, var in window._recipient_attribute_vars:
+        var.set(expected[name])
+    window._issue_recipient_key()
+    _wait_abe_idle(tk_root, window)
+    assert key_file.is_file()
+    assert window._recipient_key is None
+    assert len(window.issued_tree.get_children()) == 1
+
+    window._sender_file_path = source
+    window.sender_file_var.set(str(source))
+    for name, var in window._sender_condition_vars:
+        var.set(expected[name])
+    window._publish()
+    _wait_abe_idle(tk_root, window)
+    packages = list(distribution.glob("*.cfvabe"))
+    assert len(packages) == 1
+
+    window._recipient_key_file_path = key_file
+    window.recipient_key_file_var.set(str(key_file))
+    window.recipient_key_password_var.set("A-界面口令")
+    window._import_recipient_key()
+    _wait_abe_idle(tk_root, window)
+    assert window._recipient_key is not None
+
+    window._refresh_packages()
+    _wait_abe_idle(tk_root, window)
+    items = window.package_tree.get_children()
+    assert len(items) == 1
+    values = window.package_tree.item(items[0], "values")
+    assert values[1] == "定稿.txt"
+    assert "JNU" not in " ".join(str(value) for value in values)
+
+    window.package_tree.selection_set(items[0])
+    window._on_package_select()
+    window._export_selected_package()
+    _wait_abe_idle(tk_root, window)
+    assert exported_package.is_file()
+    assert exported_package.read_bytes() == packages[0].read_bytes()
+
+    window._decrypt_selected_package()
+    _wait_abe_idle(tk_root, window)
+    assert output.read_bytes() == source.read_bytes()
+
+    # 通过界面切换到第二个分发目录并导入刚导出的密文包；导入成功后
+    # 回调会自动刷新列表。
+    window._choose_distribution_dir()
+    assert window.distribution_var.get() == str(second_distribution)
+    window._import_packages()
+    _wait_abe_idle(tk_root, window)
+    imported = list(second_distribution.glob("*.cfvabe"))
+    assert len(imported) == 1
+    assert imported[0].read_bytes() == packages[0].read_bytes()
+    assert len(window.package_tree.get_children()) == 1
+
+    assert not errors, errors
+    joined_infos = "\n".join(message for _title, message in infos)
+    assert "界面完整流程内容" not in joined_infos
+    assert "A-界面口令" not in joined_infos
+    window.top.destroy()

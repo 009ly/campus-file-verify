@@ -1,0 +1,70 @@
+"""应用装配：创建数据目录、数据库、密钥和服务对象。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .abe.authority import AbeAuthority
+from .abe.service import AbeService
+from .abe.store import AbeStore
+from .config import AppPaths
+from .database import Database
+from .keys import KeyManager
+from .models import KeyRecord
+from .services import RegistrationService, VerificationService
+
+
+@dataclass(frozen=True)
+class AbeApplication:
+    """ABE 子系统的本地状态、AA 操作和业务服务。"""
+
+    paths: AppPaths
+    store: AbeStore
+    authority: AbeAuthority
+    service: AbeService
+
+
+@dataclass(frozen=True)
+class Application:
+    """界面层需要的全部依赖。"""
+
+    paths: AppPaths
+    database: Database
+    key_manager: KeyManager
+    active_key: KeyRecord
+    registration_service: RegistrationService
+    verification_service: VerificationService
+    abe: AbeApplication
+
+
+def build_application(paths: AppPaths | None = None) -> Application:
+    """初始化本地数据、确保存在可用签名密钥并装配服务。"""
+    paths = paths or AppPaths.default()
+    paths.ensure()
+
+    database = Database(paths.db_path)
+    database.initialize()
+
+    key_manager = KeyManager(paths, database)
+    active_key = key_manager.ensure_active_key()
+
+    abe_store = AbeStore(paths.abe_db_path)
+    abe_store.initialize()
+    abe_authority = AbeAuthority(paths, abe_store)
+    abe_service = AbeService(paths, abe_store, abe_authority)
+    abe = AbeApplication(
+        paths=paths,
+        store=abe_store,
+        authority=abe_authority,
+        service=abe_service,
+    )
+
+    return Application(
+        paths=paths,
+        database=database,
+        key_manager=key_manager,
+        active_key=active_key,
+        registration_service=RegistrationService(database, key_manager),
+        verification_service=VerificationService(database),
+        abe=abe,
+    )

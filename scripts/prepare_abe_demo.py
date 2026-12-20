@@ -1,0 +1,236 @@
+"""生成 ABE 安全分发演示数据（仅课程演示，口令公开）。
+
+默认生成到项目根目录的 ``demo-data/``。该目录包含：
+- AA 数据目录、发送者模式数据目录、接收者数据目录；
+- 公开参数 ``public/pk.json``、``schema.json``；
+- 3 个接收者密钥文件 ``keys/A.cfvakey`` 等；
+- 同一文件的 3 个不同条件密文包 ``distribution/*.cfvabe``；
+- 一份演示说明 README。
+
+目标目录非空时拒绝执行，不删除已有文件。
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from campus_file_verify.abe.schema import SenderCondition
+from campus_file_verify.bootstrap import build_application
+from campus_file_verify.config import AppPaths
+
+ADMIN_PASSWORD = "demo-admin-2026"
+KEY_PASSWORDS = {
+    "A": "demo-a-key-2026",
+    "B": "demo-b-key-2026",
+    "C": "demo-c-key-2026",
+}
+ATTRIBUTES = {
+    "A": {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "研究生",
+        "专业": "密码学",
+    },
+    "B": {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "研究生",
+        "专业": "软件工程",
+    },
+    "C": {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "本科",
+        "专业": "密码学",
+    },
+}
+CONDITIONS = {
+    "01": {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "研究生",
+        "专业": None,
+    },
+    "02": {
+        "学校": "JNU",
+        "学院": "计算机学院",
+        "培养阶段": "研究生",
+        "专业": "密码学",
+    },
+    "03": {
+        "学校": "JNU",
+        "学院": "网络空间安全学院",
+        "培养阶段": None,
+        "专业": None,
+    },
+}
+
+
+def _maybe_relative(path: Path, root: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+def _readme(target: Path) -> str:
+    root = _maybe_relative(target, PROJECT_ROOT)
+    lines = [
+        "# ABE 安全分发演示数据",
+        "",
+        "> 仅用于课程演示。口令公开、密钥为演示密钥，禁止用于真实机密文件。",
+        "",
+        "## 快速启动",
+        "",
+        "```powershell",
+        f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\aa --distribution-dir {root}\\distribution",
+        f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\sender --distribution-dir {root}\\distribution",
+        f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\receiver --distribution-dir {root}\\distribution",
+        "```",
+        "",
+        "## 口令与密钥",
+        "",
+        f"- AA 管理员口令：`{ADMIN_PASSWORD}`",
+        "- 接收者密钥导入口令：",
+        f"  - A：`{KEY_PASSWORDS['A']}`",
+        f"  - B：`{KEY_PASSWORDS['B']}`",
+        f"  - C：`{KEY_PASSWORDS['C']}`",
+        f"- 接收者密钥文件：`{root}\\keys\\A.cfvakey`、`B.cfvakey`、`C.cfvakey`",
+        f"- 公开参数：`{root}\\public\\pk.json`、`schema.json`",
+        "",
+        "## 接收者属性",
+        "",
+        "| 接收者 | 学校 | 学院 | 培养阶段 | 专业 |",
+        "|---|---|---|---|---|",
+    ]
+    for name, attrs in ATTRIBUTES.items():
+        lines.append(
+            f"| {name} | {attrs['学校']} | {attrs['学院']} | "
+            f"{attrs['培养阶段']} | {attrs['专业']} |"
+        )
+    lines += [
+        "",
+        "## 演示密文包",
+        "",
+        "三个密文包使用同一份源文件 `files\\课程定稿.txt`：",
+        "",
+        "| 包 ID | 公开受限条件（概念） | A | B | C |",
+        "|---|---|---|---|---|",
+        "| `01010101010101010101010101010101` | 学校=JNU∧学院=计算机学院∧培养阶段=研究生；专业不限 | 可解密 | 可解密 | 失败 |",
+        "| `02020202020202020202020202020202` | 学校=JNU∧学院=计算机学院∧培养阶段=研究生∧专业=密码学 | 可解密 | 失败 | 失败 |",
+        "| `03030303030303030303030303030303` | 学校=JNU∧学院=网络空间安全学院；其余不限 | 失败 | 失败 | 失败 |",
+        "",
+        "界面列表中只会看到公开文件名、受限属性名称和包标识。",
+        "",
+        "## 角色目录",
+        "",
+        f"- `{root}\\aa`：属性权威数据目录，含演示 msk、已签发密钥记录、RSA 本地签名密钥和演示登记记录。",
+        f"- `{root}\\sender`：仅公开参数（无 msk），用于演示发送者模式。",
+        f"- `{root}\\receiver`：没有 ABE 系统/公开参数的接收者数据目录；导入 `keys` 中的密钥即可领取。",
+        "",
+        "详细演示步骤见 `../docs/abe-demo-script.md`（默认输出路径时）；用户手册见 `../docs/abe-user-guide.md`。",
+        "",
+        "## 说明",
+        "",
+        "- 演示密钥/口令是公开信息，不代表真实安全部署。",
+        "- 源文件、AA 数据目录、发送者和接收者目录均为本地离线演示用途。",
+        "- 演示数据由 `scripts/prepare_abe_demo.py` 生成；若需重新生成，请先选择新的输出目录。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="生成 ABE 安全分发课程演示数据")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=PROJECT_ROOT / "demo-data",
+        help="演示数据输出目录（默认：项目根目录/demo-data）",
+    )
+    args = parser.parse_args(argv)
+    target = args.output.expanduser().resolve()
+    if target.exists() and any(target.iterdir()):
+        print(f"目标目录非空，拒绝覆盖：{target}", file=sys.stderr)
+        return 1
+    target.mkdir(parents=True, exist_ok=True)
+    files_dir = target / "files"
+    public_dir = target / "public"
+    keys_dir = target / "keys"
+    distribution = target / "distribution"
+    for directory in (files_dir, public_dir, keys_dir, distribution):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    course_file = files_dir / "课程定稿.txt"
+    course_file.write_text(
+        "JNU 软件安全课程演示文件。\n"
+        "这是用于 ABE 安全分发演示的课程定稿内容。\n",
+        encoding="utf-8",
+    )
+    report_file = files_dir / "实验报告.txt"
+    report_file.write_text(
+        "JNU 文件核对演示实验报告。\n"
+        "用于演示原有登记、签名和核对功能。\n",
+        encoding="utf-8",
+    )
+
+    aa_paths = AppPaths(target / "aa", distribution_dir=distribution)
+    aa_app = build_application(aa_paths)
+    aa_app.abe.authority.initialize(ADMIN_PASSWORD)
+    aa_app.registration_service.register_file(course_file)
+    aa_app.registration_service.register_file(report_file)
+
+    for name, attributes in ATTRIBUTES.items():
+        issued = aa_app.abe.authority.issue_recipient_key(
+            name,
+            attributes,
+            ADMIN_PASSWORD,
+            KEY_PASSWORDS[name],
+        )
+        shutil.copy2(issued.key_file_path, keys_dir / f"{name}.cfvakey")
+
+    aa_app.abe.authority.export_public_key(public_dir / "pk.json")
+    aa_app.abe.authority.export_schema(public_dir / "schema.json")
+
+    context = aa_app.abe.service.public_context()
+    for package_index, (prefix, condition) in enumerate(
+        CONDITIONS.items(),
+        start=1,
+    ):
+        condition_obj = SenderCondition.from_mapping(context.schema, condition)
+        package_id = bytes([package_index]) * 16
+        aa_app.abe.service.publish(
+            course_file,
+            condition_obj,
+            distribution_dir=distribution,
+            package_id=package_id,
+            created_at=f"2026-12-20 12:0{package_index}:00",
+        )
+
+    sender_paths = AppPaths(target / "sender", distribution_dir=distribution)
+    sender_app = build_application(sender_paths)
+    sender_app.abe.authority.import_public_parameters(
+        public_dir / "pk.json",
+        public_dir / "schema.json",
+    )
+    receiver_paths = AppPaths(target / "receiver", distribution_dir=distribution)
+    build_application(receiver_paths)
+
+    (target / "README.md").write_text(_readme(target), encoding="utf-8")
+    print(f"演示数据已生成：{target}")
+    print(f"AA 管理员口令：{ADMIN_PASSWORD}")
+    for name in ("A", "B", "C"):
+        print(f"{name} 密钥口令：{KEY_PASSWORDS[name]}")
+    print(f"分发目录：{distribution}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,200 @@
+# ABE 安全分发测试报告
+
+| 项目 | 内容 |
+|---|---|
+| 文档版本 | v1.0 |
+| 日期 | 2026-12-20 |
+| 适用代码 | `campus-file-verify` 0.2.0（2026-12-20 工作树；Git HEAD `c8baf5e` + 未提交代码；标签待项目负责人完成） |
+| 测试环境 | Windows 11 10.0.26200 x64；Python 3.12.3；Tkinter 8.6；SQLite 3；`cryptography==51.0.1`；`mclbn256==1.3.5`；`pytest==9.2.0` |
+| 相关文档 | [测试计划](abe-test-plan.md)、[缺陷清单](abe-defect-list.md)、[验收检查表](abe-acceptance-checklist.md)、[需求追踪矩阵](abe-requirements-traceability.md)、[性能 JSON](abe-performance-results.json) |
+
+## 1. 结论摘要
+
+- **全量自动化测试 221 项通过**：原有功能 38 项；ABE 专项 181 项（`tests/abe` 175 项 + ABE 界面测试 6 项）；交付/复现测试 2 项。0 失败，0 跳过。
+- **干净环境可复现**：在全新 venv 中按 `requirements.lock` 安装后，`pip check` 通过，全量测试 **221 项通过**。
+- **性能目标全部达到**：图 4 原语、A2BE 适配解密、10 MiB 文件服务层发布/解密和 100 MiB 流式文件峰值内存均低于阶段 7 目标（详见 §5）。
+- **阶段 7 共关闭 5 个缺陷**：requirements 中文编码导致 pip 安装失败、MCL 版本/加载健壮性测试缺口、FR-16 密文包导入导出缺失、ABE 页签内容裁剪、高 DPI 表格长字段显示。详见 §6 和 [缺陷清单](abe-defect-list.md)。
+- **仍未完成的人工/负责人事项**：用户手册独立实测、真实 Windows ACL/共享权限检查、最终 Git 提交/标签、原 SRS DOCX 是否合并、实际课堂演示/录屏（若课程要求），以及原始 SRS NFR-01 的界面点击耗时测量。见 §8 和 [阶段 7–8 用户待办](../阶段7-8_用户待办事项.md)。
+
+本报告的测试验证的是实现正确性和业务安全性质；FABESA 图 4 的 IND-CPA/密文匿名性证明来自论文，不由本项目测试重新证明。
+
+## 2. 测试执行与可复现性
+
+### 2.1 项目 venv
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+# 结果：221 passed in 37.14s
+```
+
+### 2.2 干净 venv 安装
+
+测试步骤：使用项目 Python 创建临时干净 venv，执行 `pip install -r requirements.lock`，再执行 `pip check` 和 `pytest -q`。首次尝试暴露出 requirements 文件中文注释在中文 Windows 默认 cp936 下不可读的缺陷（ABE-D-001）；修复后结果：
+
+```text
+pip install -r requirements.lock   → 成功（安装锁定的 10 个包）
+pip check                          → No broken requirements found.
+pytest -q                          → 221 passed in 33.60s
+```
+
+干净 venv 只包含 `requirements.lock` 中的包；本机交互式 `.venv` 中另有此前环境的 Flask 等包，不属于项目依赖，ABE 测试不依赖它们。验证后临时 clean venv 已删除。
+
+### 2.3 测试数量按文件
+
+| 文件 | 数量 | 说明 |
+|---|---:|---|
+| `tests/abe/test_pairing.py` | 34 | 群/配对/HashToG1/序列化/随机源/MCL loader/版本/临时目录 |
+| `tests/abe/test_kpabe.py` | 24 | 图 4 Setup/KeyGen/Enc/Dec、匹配/随机性/负例 |
+| `tests/abe/test_msp.py` | 19 | 公式/MSP/重建系数/非法策略 |
+| `tests/abe/test_schema.py` | 6 | 属性字典/规范化/条件校验 |
+| `tests/abe/test_adaptation.py` | 21 | own OR ANY、A/B/C 矩阵、分支选择 |
+| `tests/abe/test_hybrid_envelope.py` | 24 | HKDF/AES-GCM/清单/分块/填充/包结构/临时文件 |
+| `tests/abe/test_keyfiles_authority.py` | 15 | 密钥文件、AA 初始化/签发/重签发、审计、备份恢复 |
+| `tests/abe/test_service_integration.py` | 16 | 发布/列表/解密、矩阵、篡改、包导入导出、失败清理、重启 |
+| `tests/abe/test_service_authority.py` | 9 | AA↔服务、仅接收者、仅发送者、重启、恢复、丢失 msk |
+| `tests/abe/test_security_audit.py` | 4 | 跨密钥行拼接、错误统一、受限字段/审计/密钥文件泄漏扫描、资源边界 |
+| `tests/abe/test_cli.py` | 3 | CLI 全流程、公开参数、发送者模式 |
+| `tests/test_ui_smoke.py` | 8 | 原界面 2 项 + ABE 界面 6 项（含完整后台流程、导入导出、失败复位） |
+| `tests/test_crypto.py` / `test_database.py` / `test_services.py` | 9 / 7 / 20 | 原有登记/核对/签名/数据库回归 |
+| `tests/test_packaging.py` | 2 | requirements 编码/可读性回归 |
+| **合计** | **221** | 原有 38 + ABE 专项 181 + 交付回归 2 |
+
+## 3. 验收测试矩阵（计划 §7.8）
+
+| 序号 | 验收项 | 结论 | 证据 |
+|---:|---|---|---|
+| 1 | AA 初始化并导出/导入公钥 | 通过 | `test_authority_initialize_and_persist`、公开参数导入测试、CLI 导出/导入测试 |
+| 2 | 为 A/B/C 签发不同属性密钥 | 通过 | `test_authority_issues_independent_keys_and_records_no_secret_values`、A/B/C 服务矩阵 |
+| 3 | 按 §2.5 三种条件发布同一文件 | 通过 | `test_abc_full_envelope_matrix`、演示数据三包同源文件 |
+| 4 | 列表只显示允许字段 | 通过 | UI 列表列检查、安全公开面扫描、扫描时跳过损坏/临时文件 |
+| 5 | A/B/C 解密矩阵与预期一致 | 通过 | `test_abc_full_envelope_matrix`、演示数据独立矩阵检查 |
+| 6 | 修改公开头、ABE 密文、清单、文件块分别失败 | 通过 | `test_tampered_header_manifest_abe_and_file_chunks_are_rejected`、格式负例 |
+| 7 | 重启后仍可解密 | 通过 | `test_restart_reloads_persisted_system_and_decrypts_package`、接收者独立目录测试 |
+| 8 | 备份/恢复后可解密并继续签发 | 通过 | `test_backup_restore_then_decrypt_original_package`、丢失 msk 负例 |
+| 9 | 原文件 SHA-256 不变、解密文件逐字节一致 | 通过 | 发布/解密往返、空/1 字节/10 MiB/中文内容用例 |
+| 10 | 原项目测试与界面回归通过 | 通过 | 原 38 项全部通过；关闭 ABE 窗口后主窗口仍存在 |
+| 11 | 性能测试达到目标 | 通过 | §5；[性能 JSON](abe-performance-results.json) |
+| 12 | 文档与代码版本一致、用户手册独立实测 | **部分完成** | 文档已形成并一致；独立实测由项目负责人组织非开发人员执行，当前待填（OPEN-01） |
+
+## 4. 安全测试与代码走查
+
+| 编号 | 结果 | 证据/说明 |
+|---|---|---|
+| ST-ABE-01 无匹配属性不能解密 | 通过 | A/B/C 矩阵、缺 attribute 分支、错误接收者、丢失 msk 后已有密钥可解密 |
+| ST-ABE-02 合谋/拼接密钥 | 通过（限定范围） | 测试中 B 缺培养阶段、C 缺专业，互换缺失维度密钥行后仍无法满足“本科+软件工程”；正式抗合谋性依赖论文证明，测试不是合谋不可能性的证明 |
+| ST-ABE-03 公开信息泄漏 | 通过 | 公开头、完整包、审计库、接收者密钥文件对秘密属性值/文件内容/口令/msk 标量扫描；UI 列表字段检查 |
+| ST-ABE-04 密钥保护 | 通过 | 错误口令/篡改/头载荷不匹配拒绝；接收者密钥文件不含 msk 标记/标量；分发目录只含 `.cfvabe` |
+| ST-ABE-05 判定预言机 | 通过（文本一致性） | 属性不满足/密文篡改共享 `"无法解密，可能属性不满足或密文损坏。"`；未做恒时性保证，见威胁模型 |
+| ST-ABE-06 解析健壮性 | 通过（定向测试） | 魔数/长度/头上限/分节/ABE 群元素/清单/分块校验；超大分节声明、路径式文件名拒绝 |
+| ST-ABE-07 临时文件 | 通过 | 发布失败无临时包；导入/导出失败清理临时文件；解密失败无输出；`test_package_transfer_write_failure_removes_temporary_file` |
+| ST-ABE-08 权限与备份 | 部分自动/人工待确认 | 备份恢复和目录分离通过；Windows ACL/共享目录只读未在自动化中模拟，列为 OPEN-02 |
+| ST-ABE-09 代码走查 | 通过 | 生产代码使用 `secrets`；未发现 `eval/exec/pickle/subprocess/os.system`；无长硬编码十六进制密钥；MCL 版本 guard 已加；CLI/UI 不把 traceback 展示给用户（仅 stderr 诊断）；审计不存秘密。详见下方代码走查记录 |
+| ST-ABE-10 依赖与许可 | 通过 | `requirements.lock` 精确版本；`pip check` 通过；`THIRD_PARTY_NOTICES.md` 记录 cryptography/mclbn256/MCL/pytest 及传递依赖；mclbn256 元数据许可为 MIT。发布前仍应复核上游许可 |
+
+### 4.1 代码走查记录
+
+检查范围：`campus_file_verify/` 生产代码（不含测试、构建脚本）。
+
+- 随机数：生产代码仅使用 `secrets`（`pairing.random_scalar`/`random_nonzero_scalar`/`random_gt`、包 ID、salt、nonce、key_id）；测试通过 `DeterministicRandom` 注入随机源。
+- 危险执行/序列化：未检索到 `eval(`、`exec(`、`pickle`、`subprocess`、`os.system`、`shell=True` 在产品代码中的使用。
+- 长硬编码密钥：未检索到长度 ≥32 的十六进制字面量密钥。
+- 密码原语：群/配对由 mclbn256/MCL 提供；AES-GCM、HKDF、scrypt、SHA-256、RSA-PSS 由 cryptography/标准库提供；未自行实现底层原语。图 4/MSP/A2BE/混合组合按论文和计划实现，且有测试覆盖。
+- 版本/异常：MCL 运行时版本检查、ABE 套件/版本/参数/字典版本检查均存在；CLI 返回非零码；UI 将已识别错误显示为可读消息，意外异常只输出简略类型给用户并写 stderr。
+- 日志：审计 `audit_events` 只写事件/结果/错误类别和包 ID；公开头/列表中无属性值、正文、口令、msk。`traceback.print_exc` 仅用于开发诊断，不写入数据库/审计，也未观察到包含秘密参数。
+- 依赖检查：`pip check` 输出 `No broken requirements found.`
+
+## 5. 性能测试结果（计划 §7.7）
+
+测试脚本：`scripts/benchmark_abe.py`；每个计时指标连续运行 5 次，取中位数；原始 5 个样本保存在 [abe-performance-results.json](abe-performance-results.json)。
+
+测试环境：
+
+- 操作系统：Windows 11 10.0.26200 SP0，64 位；
+- 处理器：Intel64 Family 6 Model 170 Stepping 4, GenuineIntel；
+- Python 3.12.3（conda-forge 构建）；`cryptography==51.0.1`；`mclbn256==1.3.5`；`pytest==9.2.0`。
+
+| 指标 | 规模 | 中位数 | 目标 | 结果 |
+|---|---|---:|---:|---|
+| ABE Setup | BN254 一次 | 0.000481 s | ≤ 0.5 s | 通过 |
+| ABE KeyGen | 4 维、8 行接收者策略 | 0.004593 s | ≤ 0.2 s | 通过 |
+| ABE Enc | 4 个属性维度 | 0.002111 s | ≤ 0.2 s | 通过 |
+| ABE Dec（图 4 原语） | 相容密钥/密文 | 0.000901 s | ≤ 0.2 s | 通过 |
+| ABE Dec（A2BE 适配路径） | 4 维、8 行策略 | 0.000776 s | ≤ 0.2 s | 通过 |
+| 10 MiB 文件服务层发布/加密 | 含 ABE、HKDF、AES-GCM、审计 | 0.087043 s | ≤ 1.5 s | 通过 |
+| 10 MiB 文件服务层解密 | 含 ABE、AES-GCM、两遍验证 | 0.070898 s | ≤ 1.5 s | 通过 |
+| 100 MiB 文件发布 Python 峰值 | tracemalloc | 20.046 MiB | ≤ 64 MiB | 通过 |
+| 100 MiB 文件解密 Python 峰值 | tracemalloc | 12.096 MiB | ≤ 64 MiB | 通过 |
+
+说明：
+
+- 100 MiB 文件经填充桶按 128 MiB 处理，包大小约 128.002 MiB；100 MiB 文件没有被一次性载入 Python 堆。
+- 内存目标 64 MiB 是阶段 7 根据“不得一次性整文件载入”的要求确定；它指 `tracemalloc` 跟踪的 Python 分配峰值，不包含 native 库/解释器基线工作集。
+- 10 MiB 服务层指标包含 `AbeService` 的上下文加载/审计，属于服务层可复现口径。
+- UI 交互响应由 `test_abe_window_full_background_workflow` 在后台操作期间持续泵送 Tk 事件循环验证；未将其换算成数值延迟。演示时可直接观察窗口不冻结。
+- 原始样本数、机器信息和时间戳见 JSON。测试运行时的 CPU 频率、缓存和系统负载会导致个位数毫秒到数十毫秒波动；本报告记录本次实测。
+
+## 6. 缺陷与回归
+
+阶段 7 关闭缺陷 5 个，详情见 [缺陷清单](abe-defect-list.md)：
+
+| 编号 | 摘要 | 严重程度 | 状态 |
+|---|---|---|---|
+| ABE-D-001 | requirements 文件中文注释导致中文 Windows 下 pip 读取失败 | 高 | 已修复；干净 venv 安装验证 |
+| ABE-D-002 | MCL loader 缺少重复加载/错误版本/缺失库测试及运行时版本校验 | 中 | 已修复；增加测试和版本 guard |
+| ABE-D-003 | FR-16 要求密文包导入/导出但原服务/UI 未提供 | 高 | 已修复；服务/UI/测试通过 |
+| ABE-D-004 | ABE 默认窗口下部分操作控件不可达、无页签滚动 | 高 | 已修复；滚动页签/窗口/按钮布局；截图和 UI 测试回归 |
+| ABE-D-005 | 高 DPI 下公开列表长字段截断 | 低 | 已修复；窗口/列宽调整并重新截图 |
+
+修复后的最终回归：项目 venv 221 项通过；干净 venv 221 项通过。未发现未解决的高/中严重度代码缺陷。开放事项（非代码失败）见 §8。
+
+## 7. UI、演示数据与截图
+
+- UI 测试：`tests/test_ui_smoke.py` 共 8 项（原界面 2 + ABE 6）；后台完整流程测试覆盖初始化→签发→发布→列表→导出包→解密→切换分发目录→导入包→自动刷新。
+- 截图 6 张，使用 `demo-data/` 生成，位于 [docs/screenshots/](screenshots/)：
+  - `00-main-window.png`：原主窗口 + ABE 入口按钮；
+  - `01-authority.png`、`01b-authority-issued.png`：AA 页顶部与滚动后的签发记录；
+  - `02-sender.png`：发送条件/公开名称预览/发布；
+  - `03-recipient-list.png`：解锁 A、公开列表与包列表；
+  - `04-settings.png`：公开参数、导出/备份/审计入口与已知限制。
+- 演示数据：`demo-data/` 由 `scripts/prepare_abe_demo.py` 生成；含 A/B/C 密钥、3 个密文包、AA/发送者/接收者三种数据目录；矩阵经单独检查确认（A 可解条件 1/2，B 可解条件 1，C/条件 3 均失败）。
+- 截图环境为当前测试机的 Windows 200% 缩放；实际演示时窗口可调整大小，页签可滚动。ABE 窗口默认 1280×900。
+
+## 8. 未解决问题与遗留风险
+
+| 编号/类别 | 说明 | 责任/处理 |
+|---|---|---|
+| OPEN-01 | 用户手册独立实测（非开发人员）尚未执行 | 项目负责人；见用户手册 §9 |
+| OPEN-02 | Windows ACL、共享目录只读/写入权限未在真实多账户环境中自动化验证 | 项目负责人/部署环境；见威胁模型和缺陷清单 |
+| OPEN-03 | Git commit/tag 未生成；报告中的代码基线为工作树 | 项目负责人提交并更新本报告 |
+| OPEN-04 | 原 SRS DOCX 未修改；增补为独立文档，是否合并待定 | 项目负责人/课程要求 |
+| OPEN-05 | 实际课堂演示、录屏（如课程要求）未完成 | 项目负责人按 [演示脚本](abe-demo-script.md) 执行 |
+| OPEN-06 | 若最终演示机不同，性能数据需在目标机复测 | 项目负责人重新运行 `scripts/benchmark_abe.py` |
+| OPEN-07 | 原始 SRS NFR-01 的界面点击耗时（点击“核对文件”到结果显示 ≤3 秒，连续 5 次）尚未在最终电脑记录 | 项目负责人按用户待办 B0 测量并附入项目报告；本报告的 ABE 性能与业务层基准不替代该口径 |
+| 残余风险-1 | FABESA 安全证明未形式化复核；本项目测试不替代论文证明 | 文档声明；如需更强保证需同行复核/形式化工作 |
+| 残余风险-2 | 公开受限属性名称、分节长度/填充桶、近似大小、时间和本机元数据会泄漏 | 已接受默认；见威胁模型 |
+| 残余风险-3 | 无动态撤销、无发送者认证、无 CCA、BN254 约 100-bit | 已接受范围；见 ADR/威胁模型/用户手册 |
+| 残余风险-4 | 错误文本统一但未做恒时处理；终端/OS 被攻破不在防护范围 | 安全边界声明 |
+| 残余风险-5 | 高 DPI/长路径/Win32 表格显示可能需要调整列宽；原主窗口在大缩放/长路径下仍可能截断 | 非 ABE 功能失败；用户可调整列宽/窗口/横向滚动 |
+| 残余风险-6 | 100 MiB 内存指标为 Python tracemalloc 峰值，不含 native 工作集 | 测试报告已披露 |
+
+## 9. 文档一致性与复核
+
+已同步：
+
+- README：ABE 进度、运行/CLI、数据边界、已知限制、测试/性能命令、文档链接；
+- 实现计划 §6.2：阶段 3–6 实施记录；本报告和交付文档覆盖阶段 7–8；
+- 需求增补：FR-08～FR-19、NFR-04～NFR-08、公开/保密清单、范围和验收；
+- 格式说明：当前字节级格式与密钥文件编码；
+- 设计文档、威胁模型、用户手册、测试计划、缺陷清单、验收表、追踪矩阵；
+- `requirements.lock` 与 `THIRD_PARTY_NOTICES.md` 已更新版本/说明；
+- 演示数据、截图、演示脚本和 PPT 的版本以本项目 0.2.0 为准。
+
+最终一致性复核：原 38 项测试、ABE 181 项、交付回归 2 项共 221 项通过；图 4/适配/格式/密钥文件描述与代码和测试一致；未把图 4 描述为 CP-ABE 或全策略隐藏。
+
+## 10. 结论
+
+阶段 7 的自动化测试、安全验证、性能测试、缺陷修复和回归已完成；阶段 8 的设计、格式、威胁模型、用户手册、测试计划/报告、需求增补、追踪矩阵、演示脚本、演示数据、截图和 PPT 已产出。**用户手册独立实测、真实 ACL/共享权限检查、最终 Git 提交/标签、SRS DOCX 合并与课堂演示/录屏需由项目负责人完成**；完成这些人工项后，可将 [验收检查表](abe-acceptance-checklist.md) 更新为最终签字版本。
+
+---
+
+**报告结束。** 本报告的自动化执行日期为 2026-12-20；原始输出和性能样本可复跑命令复现。

@@ -1,26 +1,27 @@
-# ABE 安全分发演示脚本（0.3.0）
+# ABE 安全分发演示脚本（0.3.0/0.4.0）
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1（2026-12-21，适用 0.3.0/P0/P1-A） |
-| 日期 | 2026-12-21 |
-| 适用代码 | `campus-file-verify` 0.3.0（2026-12-21 工作树） |
-| 演示数据 | 用 0.3.0 `scripts/prepare_abe_demo.py --output <新目录>` 生成；公开口令，仅课程使用 |
-| 截图/PPT | 当前 `docs/screenshots/` 和 `docs/ABE_安全分发_演示.pptx` 仍为 0.2.0（四页签、无发送者签名演示）；按负责人安排后续重拍/重做 |
+| 文档版本 | v1.2（2026-12-22，适用 0.4.0 工作树；主体 0.3.0 流程仍有效） |
+| 日期 | 2026-12-22 |
+| 适用代码 | `campus-file-verify` 0.4.0（分支 `feat/p1b-v0.4.0`） |
+| 演示数据 | 0.4.0 `scripts/prepare_abe_demo.py --output <新目录>` 或 `scripts/generate_demo.cmd` 生成；公开口令，仅课程使用 |
+| 截图/PPT | 当前 `docs/screenshots/` 和 `docs/ABE_安全分发_演示.pptx` 仍为 0.2.0（四页签、无发送者签名/版本/凭证/回执演示）；按负责人安排后续重拍/重做 |
 
-目标：在约 10–15 分钟里展示“AA 签发与公开参数签名 → 发送者信任/签名发布 → 接收者验证来源并领取 → 登记/发送闭环 → 失败矩阵、信任与保密边界”，并说明与论文图 4 的对应、测试/性能结果和 0.3.0 的限制。
+目标：在约 10–15 分钟里展示“AA 签发与公开参数签名 → 发送者信任/签名发布 → 接收者验证来源并领取 → 登记/发送闭环 → 失败矩阵、信任与保密边界”，并说明与论文图 4 的对应、测试/性能结果和 0.3.0 的限制。0.4.0 的文件版本、验证凭证和签收回执可结合第 6 节演示。
 
 ## 1. 演示前检查清单
 
 - [ ] 在 `campus-file-verify` 项目目录打开 PowerShell；可选运行 `.venv\Scripts\python.exe -m pytest -q`。
-- [ ] 使用**0.3.0 新生成**的演示目录；旧 `demo-data/`（0.2.0）未自动改写，可能含旧签名密钥和 v1 包：
-  `.\.venv\Scripts\python.exe scripts\prepare_abe_demo.py --output D:\cfv-demo-0.3.0`
-- [ ] 三个窗口准备（建议提前打开，桌面宽度 1280+，新演示目录以 `D:\cfv-demo-0.3.0` 为例）：
-  - AA：`--data-dir D:\cfv-demo-0.3.0\aa --distribution-dir D:\cfv-demo-0.3.0\distribution`
-  - 发送者：`--data-dir D:\cfv-demo-0.3.0\sender --distribution-dir D:\cfv-demo-0.3.0\distribution`
-  - 接收者：`--data-dir D:\cfv-demo-0.3.0\receiver --distribution-dir D:\cfv-demo-0.3.0\distribution`
+- [ ] 使用**0.4.0 新生成**的演示目录；旧 `demo-data/` 未自动改写，可能含旧签名密钥和 v1 包。一键脚本会生成独立的 `demo-data-v040/`：
+  `.\scripts\generate_demo.cmd`，或
+  `.\.venv\Scripts\python.exe scripts\prepare_abe_demo.py --output D:\cfv-demo-0.4.0`
+- [ ] 三个窗口准备（建议提前打开，桌面宽度 1280+，新演示目录以 `D:\cfv-demo-0.4.0` 为例）：
+  - AA：`--data-dir D:\cfv-demo-0.4.0\aa --distribution-dir D:\cfv-demo-0.4.0\distribution`
+  - 发送者：`--data-dir D:\cfv-demo-0.4.0\sender --distribution-dir D:\cfv-demo-0.4.0\distribution`
+  - 接收者：`--data-dir D:\cfv-demo-0.4.0\receiver --distribution-dir D:\cfv-demo-0.4.0\distribution`
 - [ ] 演示数据内容：AA 管理员口令 `demo-admin-2026`；A/B/C 密钥口令见生成脚本输出；密钥在 `<新目录>\keys\`；AA 验签公钥/已签名清单/演示发送者公钥在 `<新目录>\public\`。
-- [ ] 新生成演示数据默认：三个密文包是 v2 签名包；接收者目录已预置演示发送者公钥为可信。不要用公开演示口令或信任配置处理真实数据。
+- [ ] 新生成演示数据默认：三个密文包是 v2 签名包；接收者目录已预置演示发送者公钥为可信；AA 中有两版课程定稿和加密历史快照、验证凭证；接收者 A 已领取包 01 并生成回执，回执已导入 AA 发送端。不要用公开演示口令或信任配置处理真实数据。
 - [ ] 若需要从 0.2.0 旧数据目录继续演示，先备份并用 `keytool migrate-legacy` 显式迁移旧签名密钥，确认状态为 ready；不要直接删除 `keys/`。
 - [ ] 关闭遮挡应用；保持演示机电源/屏幕常亮。
 
@@ -83,10 +84,10 @@
 
 ```powershell
 # 在 campus-file-verify 目录执行；新演示目录示例
-& '.\.venv\Scripts\python.exe' -c "from pathlib import Path; src=Path(r'D:\cfv-demo-0.3.0\distribution\02020202020202020202020202020202.cfvabe'); b=bytearray(src.read_bytes()); b[-1]^=1; out=Path(r'D:\cfv-demo-0.3.0\negative-dist'); out.mkdir(exist_ok=True); (out/src.name).write_bytes(b); print('created', out/src.name)"
+& '.\.venv\Scripts\python.exe' -c "from pathlib import Path; src=Path(r'D:\cfv-demo-0.4.0\distribution\02020202020202020202020202020202.cfvabe'); b=bytearray(src.read_bytes()); b[-1]^=1; out=Path(r'D:\cfv-demo-0.4.0\negative-dist'); out.mkdir(exist_ok=True); (out/src.name).write_bytes(b); print('created', out/src.name)"
 ```
 
-- 在接收者窗口把分发目录改为 `D:\cfv-demo-0.3.0\negative-dist`，刷新并尝试解密。
+- 在接收者窗口把分发目录改为 `D:\cfv-demo-0.4.0\negative-dist`，刷新并尝试解密。
 - 最后的字节属于文件分块：包结构/发送者签名可能仍通过，文件块认证/摘要失败后不会生成输出；若篡改公开头、清单或签名对象，则更早被解析/AEAD/签名验证拒绝。说明“列表结构可解析”不等于明文可信。
 
 ### 6. 信任、公开参数、备份/审计与维护（约 2 分钟）
@@ -101,9 +102,9 @@
 
 ### 7. 收尾（约 1 分钟）
 
-- 展示测试/性能：**272 项自动化测试通过**（全量、0 跳过；实现报告以最终运行结果为准）、A/B/C 矩阵、篡改失败、干净 venv 复现和性能中位数。
-- 强调与论文图 4 对应：`Setup/KeyGen/Enc/Dec` 在 `pairing/kpabe/msp`；A2BE 适配在 `adaptation`；混合封装在 `hybrid/envelope`；0.3.0 只在其上增加应用层发送者签名/信任，不改变图 4 的密码参数。
-- 说明限制：无动态撤销、无 CP-ABE/任意访问树、无可信时间戳/PKI、无完整方案 CCA 声明、无在线服务；P1-B/P2/P3 未实施。
+- 展示测试/性能：**314 项自动化测试通过**（全量、0 跳过；实现报告以最终运行结果为准）、A/B/C 矩阵、篡改失败、全新 venv 复现、版本/凭证/回执回归和性能中位数。
+- 强调与论文图 4 对应：`Setup/KeyGen/Enc/Dec` 在 `pairing/kpabe/msp`；A2BE 适配在 `adaptation`；混合封装在 `hybrid/envelope`；0.3.0 只在其上增加应用层发送者签名/信任，0.4.0 再增加文件版本/快照、回执、独立凭证和打包，不改变图 4 的密码参数。
+- 说明限制：无动态撤销、无 CP-ABE/任意访问树、无可信时间戳/PKI、无完整方案 CCA 声明、无在线服务；FR-26～FR-28（审计完整性、批量、概览）与 P2/P3 未实施。
 - 结束语：先保证密码学正确、公开面最小、完整性验证和诚实状态，再讨论更大范围部署。
 
 ## 3. 5 分钟精简版
@@ -115,7 +116,7 @@
 | 现象 | 处理 |
 |---|---|
 | 窗口内容被截断/按钮看不到 | 拖动纵向滚动条、调整窗口大小/最大化；高 DPI 下拖列宽 |
-| 列表为空/选错目录 | 确认使用新生成的 `D:\cfv-demo-0.3.0\distribution`；点击刷新 |
+| 列表为空/选错目录 | 确认使用新生成的 `D:\cfv-demo-0.4.0\distribution`；点击刷新 |
 | 解密失败/密钥不对 | 确认对应 `.cfvakey`、口令大小写；核对 A/B/C 属性矩阵 |
 | v2 包提示签名者未曾信任 | 核对发送者公钥指纹并在“可信公钥”导入；演示数据接收者默认应已信任演示发送者，检查是否用了旧目录 |
 | 签名密钥旧版未迁移/缺失 | 不要现场删除 `keys/`；先备份并 `keytool migrate-legacy`，或按用户待办明确处理 |
@@ -127,9 +128,16 @@
 
 - 公开口令只用于演示数据；不要在真实文件上使用。
 - 不要展示真实 msk、签名私钥、`.vault.json`、密钥文件内容、口令输入过程或本机敏感路径。
-- 录屏/截图时确认没有浏览器/聊天等无关窗口；不要把旧 0.2.0 截图说成 0.3.0 界面。
+- 录屏/截图时确认没有浏览器/聊天等无关窗口；不要把旧 0.2.0 截图说成 0.4.0 界面。
 - 真实部署应使用不同 Windows 账户/设备、受控 ACL、独立可信渠道核对公钥和强口令；课程中多数据目录只是角色模拟。DPAPI 签名密钥和 ABE 备份不跨 Windows 用户/机器直接恢复。
+
+## 6. 0.4.0 增补演示（可选，约 3 分钟）
+
+1. **文件版本与历史恢复**：在 AA 窗口打开主窗口右上角“文件工作台”，选择 `课程定稿.txt`。展示 v2 定稿和 v1 初稿、各自 SHA-256、修改说明和快照状态；选择 v1 点击“验证所选版本”，应显示快照/签名通过；点击“恢复为新版本…”，保存到一个不存在的新路径，确认形成 v3 且来源为“恢复”。强调不覆盖旧文件，恢复内容来自真实加密快照。演示数据生成器已创建两版和两份快照。
+2. **独立离线验证凭证**：回主窗口点击“生成验证凭证…”，为 `files\课程定稿.txt` 生成 `.cfvverify`；再点击“验证凭证…”，选择该凭证、目标和 `public\sender-signing.pub.pem`，展示通过。可把三个文件复制到临时目录，用 `dist\cfv-credential\cfv-credential.exe verify` 重新验证；再篡改目标文件或换错误公钥演示失败。说明凭证不携带公钥、不提供可信时间。
+3. **数字签收回执**：在 AA 的 ABE 窗口“分发历史”页查看已导入的接收者 A 回执（生成器已创建 `receipts\A-包01.cfvreceipt`，接收者 A 的签收公钥在 `public\receiver-A-signing.pub.pem`）；在“可信公钥”页展示接收者角色。说明接收者是在成功解密 v2 包后主动生成回执，回执不证明已阅读或可信时间；若现场由接收者重新生成，不要声称它自动发给发送者。
+4. **收尾边界**：0.3.0 旧版本没有历史快照，只能显式补存与历史摘要一致的当前文件；FR-26～FR-28 未实现；真实 Windows ACL、独立人工测试和最终演示/录屏仍需项目负责人完成。
 
 ---
 
-**文档结束。** 配套测试结果见 [abe-test-report.md](abe-test-report.md)，逐项证据见 [P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md)，操作细节见 [abe-user-guide.md](abe-user-guide.md)。
+**文档结束。** 0.4.0 测试/打包/风险证据见 [p1b-v0.4.0 实施记录](p1b-v0.4.0-implementation-report.md)，0.4.0 数据库/文件格式变化见 [p1b-v0.4.0 格式变更](p1b-v0.4.0-format-changes.md)，旧版测试报告见 [abe-test-report.md](abe-test-report.md)，逐项 P0/P1-A 证据见 [P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md)，操作细节见 [abe-user-guide.md](abe-user-guide.md)。

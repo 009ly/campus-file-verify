@@ -10,5 +10,9 @@
 - [ADR-0006：签名私钥使用 OS 密钥保管库与显式迁移](0006-os-vault-signing-key-protection.md)
 - [ADR-0007：AA 独立签名公钥与已签名公开参数清单](0007-aa-signed-public-parameters.md)
 - [ADR-0008：路径隔离、无覆盖提交与事务性恢复](0008-p0-integrity-and-path-hardening.md)
+- [ADR-0009：受保护的内容寻址历史快照](0009-version-snapshots.md)
+- [ADR-0010：数字签收回执的独立公钥信任模型](0010-receipt-trust.md)
+- [ADR-0011：不携带公钥的离线文件验证凭证](0011-offline-verification-credential.md)
+- [ADR-0012：PyInstaller onedir 打包与 Windows CI](0012-windows-packaging-ci.md)
 
-决策日期：ADR-0001～0004 为 2026-12-17；ADR-0005～0008 为 2026-12-21。依据：[实现计划](../abe-distribution-implementation-plan.md) §11、项目负责人确认以及 P0/P1-A 审查修改计划。
+决策日期：ADR-0001～0004 为 2026-12-17；ADR-0005～0008 为 2026-12-21；ADR-0009～0012 为 2026-12-22。依据：[实现计划](../abe-distribution-implementation-plan.md) §11、项目负责人确认、P0/P1-A 审查修改计划及 0.4.0 P1-B 优先范围。

@@ -2,11 +2,13 @@
 
 | 项目 | 内容 |
 |---|---|
-| 当前版本 | `campus-file-verify` 0.3.0（P0 修复 + P1-A 业务融合；2026-12-21） |
-| 适用代码 | 2026-12-21 工作树；审查基线 `a3a0365`，分支 `fix/p0-p1a`；**未提交/未推送/未打标签** |
-| 当前测试 | 项目 `.venv`：272 passed；全新 venv 按 requirements.lock：272 passed；0 failed、0 skipped |
-| 本轮范围 | P0-01～P0-07、FR-20（发送者签名/可信联系人）、FR-21（登记/发布/领取闭环）；**未实施 P1-B/P2/P3** |
-| 详细记录 | [P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md)、[测试报告](abe-test-report.md) §11、[验收检查表](abe-acceptance-checklist.md)、[缺陷清单](abe-defect-list.md)、[性能 JSON](abe-performance-results.json) |
+| 当前版本 | `campus-file-verify` 0.4.0（P1-B 优先功能 + Windows 打包；2026-12-22） |
+| 适用代码 | 分支 `feat/p1b-v0.4.0`，基于 0.3.0 检查点 `1bf3b1c`；**未推送/未打标签** |
+| 当前测试 | 项目 `.venv`：314 passed；全新 venv 按 requirements.lock：314 passed；0 failed、0 skipped |
+| 本轮范围 | FR-22 文件版本/快照/恢复、FR-23 数字签收回执、FR-24 独立离线验证凭证、FR-25 文件工作台、Windows 打包/演示/CI；**FR-26～FR-28 未实施** |
+| 详细记录 | [0.4.0 P1-B 实施记录](p1b-v0.4.0-implementation-report.md)、[格式变更](p1b-v0.4.0-format-changes.md)、[人工验收清单](p1b-v0.4.0-acceptance-checklist.md)、[0.4.0 性能 JSON](p1b-v0.4.0-abe-performance-results.json)；0.3.0 记录如下保留 |
+
+> 以下 §1 起的 0.3.0 细节保留为历史记录；其中“P1-B 未实施”等表述仅适用于当时的 0.3.0。0.4.0 的变更、测试和未完成项以 [0.4.0 P1-B 实施记录](p1b-v0.4.0-implementation-report.md) 为准。
 
 ## 1. 0.3.0 新增与修复
 

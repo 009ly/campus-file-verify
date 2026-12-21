@@ -9,7 +9,6 @@ import pytest
 
 from campus_file_verify import credential_cli
 from campus_file_verify import verification_credentials as credential_format
-from campus_file_verify.bootstrap import build_application
 from campus_file_verify.config import AppPaths
 from campus_file_verify.credential_service import CredentialService
 from campus_file_verify.crypto import generate_key_pair
@@ -118,12 +117,22 @@ def test_credential_cli_issue_and_verify_without_data_directory(
     tmp_path: Path, capsys
 ) -> None:
     data_paths = AppPaths(tmp_path / "data")
-    application = build_application(data_paths)
     source = tmp_path / "cli-report.txt"
     source.write_bytes(b"credential cli content\n")
     public_key_file = tmp_path / "signer.pub.pem"
-    application.key_manager.export_active_public_key(public_key_file)
     credential_file = tmp_path / "cli-report.cfvverify"
+
+    assert credential_cli.main(
+        [
+            "export-public-key",
+            "--data-dir",
+            str(data_paths.data_dir),
+            "--out",
+            str(public_key_file),
+        ]
+    ) == 0
+    assert public_key_file.is_file()
+    assert "签名公钥已导出" in capsys.readouterr().out
 
     assert credential_cli.main(
         [

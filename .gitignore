@@ -224,3 +224,5 @@ __marimo__/
 
 # ABE 演示环境：由 scripts/prepare_abe_demo.py 生成，含演示密钥/数据库/密文包，默认不纳入源码仓库
 /demo-data/
+# 0.4.0 一键演示环境（generate_demo.cmd 输出，含演示密钥/历史快照/凭证/回执）
+/demo-data-v040/

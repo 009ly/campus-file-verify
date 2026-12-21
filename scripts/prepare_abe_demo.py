@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from campus_file_verify.abe.keyfiles import load_recipient_key
 from campus_file_verify.abe.schema import SenderCondition
 from campus_file_verify.bootstrap import build_application
 from campus_file_verify.config import AppPaths
@@ -92,11 +93,37 @@ def _readme(target: Path) -> str:
         "",
         "## 快速启动",
         "",
+        "优先双击项目脚本（脚本会优先使用已构建的 Windows 可执行程序）：",
+        "",
+        "```powershell",
+        "..\\scripts\\run_aa_demo.cmd",
+        "..\\scripts\\run_sender_demo.cmd",
+        "..\\scripts\\run_receiver_demo.cmd",
+        "```",
+        "",
+        "也可在源码环境中直接启动：",
+        "",
         "```powershell",
         f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\aa --distribution-dir {root}\\distribution",
         f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\sender --distribution-dir {root}\\distribution",
         f".\\.venv\\Scripts\\python.exe -m campus_file_verify --data-dir {root}\\receiver --distribution-dir {root}\\distribution",
         "```",
+        "",
+        "## 0.4.0 版本、凭证与签收演示",
+        "",
+        "- 版本历史：AA 数据目录中的逻辑文件 `课程定稿.txt` 已有两个版本（初稿、定稿）"
+        "和两份加密历史快照。打开主窗口右上角“文件工作台”，可查看、验证、恢复"
+        "历史版本，也可“安全发送此版本…”进入 ABE 发布页。",
+        f"- 独立离线验证凭证：`{root}\\credentials\\课程定稿.cfvverify`。"
+        f"在“验证凭证…”中选择 `{root}\\files\\课程定稿.txt` 和 "
+        f"`{root}\\public\\sender-signing.pub.pem` 即可验证。凭证不携带公钥；"
+        "验证者必须独立提供可信公钥。",
+        f"- 数字签收回执：`{root}\\receipts\\A-包01.cfvreceipt` 已由接收者 A 的本地"
+        "签名密钥生成，并已导入 AA 发送端的签收记录。接收者 A 的签收公钥为 "
+        f"`{root}\\public\\receiver-A-signing.pub.pem`。回执只表示接收者确认成功"
+        "解密，不代表已阅读，也不是可信时间戳。",
+        "- 接收者 A 已领取包 01，解密文件在 `files\\接收者领取演示\\` 下；"
+        "可在 AA 的 ABE 窗口“历史/签收”页查看回执。",
         "",
         "## 口令与密钥",
         "",
@@ -173,13 +200,22 @@ def main(argv: list[str] | None = None) -> int:
     public_dir = target / "public"
     keys_dir = target / "keys"
     distribution = target / "distribution"
-    for directory in (files_dir, public_dir, keys_dir, distribution):
+    credentials_dir = target / "credentials"
+    receipts_dir = target / "receipts"
+    for directory in (
+        files_dir,
+        public_dir,
+        keys_dir,
+        distribution,
+        credentials_dir,
+        receipts_dir,
+    ):
         directory.mkdir(parents=True, exist_ok=True)
 
     course_file = files_dir / "课程定稿.txt"
     course_file.write_text(
         "JNU 软件安全课程演示文件。\n"
-        "这是用于 ABE 安全分发演示的课程定稿内容。\n",
+        "这是用于演示文件版本历史的初稿内容。\n",
         encoding="utf-8",
     )
     report_file = files_dir / "实验报告.txt"
@@ -192,8 +228,21 @@ def main(argv: list[str] | None = None) -> int:
     aa_paths = AppPaths(target / "aa", distribution_dir=distribution)
     aa_app = build_application(aa_paths)
     aa_app.abe.authority.initialize(ADMIN_PASSWORD)
-    aa_app.registration_service.register_file(course_file)
-    aa_app.registration_service.register_file(report_file)
+    aa_app.registration_service.register_file(course_file, note="演示初稿")
+    course_file.write_text(
+        "JNU 软件安全课程演示文件。\n"
+        "这是用于 ABE 安全分发演示的课程定稿内容。\n",
+        encoding="utf-8",
+    )
+    aa_app.registration_service.register_file(
+        course_file,
+        note="定稿：用于 ABE 分发和版本恢复演示",
+    )
+    aa_app.registration_service.register_file(report_file, note="实验报告定稿")
+    credential_result = aa_app.credential_service.issue_file(
+        course_file,
+        credentials_dir / "课程定稿.cfvverify",
+    )
 
     for name, attributes in ATTRIBUTES.items():
         issued = aa_app.abe.authority.issue_recipient_key(
@@ -217,18 +266,21 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     context = aa_app.abe.service.public_context()
+    published = []
     for package_index, (prefix, condition) in enumerate(
         CONDITIONS.items(),
         start=1,
     ):
         condition_obj = SenderCondition.from_mapping(context.schema, condition)
         package_id = bytes([package_index]) * 16
-        aa_app.abe.service.publish(
-            course_file,
-            condition_obj,
-            distribution_dir=distribution,
-            package_id=package_id,
-            created_at=f"2026-12-20 12:0{package_index}:00",
+        published.append(
+            aa_app.abe.service.publish(
+                course_file,
+                condition_obj,
+                distribution_dir=distribution,
+                package_id=package_id,
+                created_at=f"2026-12-20 12:0{package_index}:00",
+            )
         )
 
     sender_paths = AppPaths(target / "sender", distribution_dir=distribution)
@@ -249,12 +301,41 @@ def main(argv: list[str] | None = None) -> int:
         label="演示发送者",
     )
 
+    # 接收者 A 领取第一个密文包并主动生成签收回执；回执只证明接收者完成了
+    # 成功解密，不代表已阅读，也不代表可信时间戳。
+    recipient_key = load_recipient_key(
+        keys_dir / "A.cfvakey",
+        KEY_PASSWORDS["A"],
+    )
+    claimed_dir = files_dir / "接收者领取演示"
+    claimed_dir.mkdir(parents=True, exist_ok=True)
+    decrypted = receiver_app.abe.service.decrypt(
+        published[0].package_path,
+        recipient_key,
+        claimed_dir / "包01-接收者A-解密.txt",
+        require_signed=True,
+    )
+    receipt_path = receipts_dir / "A-包01.cfvreceipt"
+    receiver_app.abe.service.issue_receipt_file(decrypted, receipt_path)
+    receiver_app.key_manager.export_active_public_key(
+        public_dir / "receiver-A-signing.pub.pem"
+    )
+    aa_app.abe.service.import_trusted_public_key(
+        public_dir / "receiver-A-signing.pub.pem",
+        role="recipient",
+        label="演示接收者 A",
+    )
+    aa_app.abe.service.import_receipt(receipt_path)
+
     (target / "README.md").write_text(_readme(target), encoding="utf-8")
     print(f"演示数据已生成：{target}")
     print(f"AA 管理员口令：{ADMIN_PASSWORD}")
     for name in ("A", "B", "C"):
         print(f"{name} 密钥口令：{KEY_PASSWORDS[name]}")
     print(f"分发目录：{distribution}")
+    print(f"验证凭证：{credential_result.path}")
+    print(f"签收回执：{receipt_path}")
+    print(f"接收者 A 签收公钥：{public_dir / 'receiver-A-signing.pub.pem'}")
     return 0
 
 

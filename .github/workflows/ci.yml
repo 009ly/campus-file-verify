@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  test:
+    name: Tests (Windows, Python 3.12.3)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-build.txt
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.lock
+      - name: Run full test suite
+        run: python -m pytest -q
+
+  package:
+    name: Package (Windows x64)
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-build.txt
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Build Windows executables
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -Clean
+      - name: Smoke test packaged executables
+        shell: pwsh
+        run: ./scripts/smoke_test_windows.ps1
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: campus-file-verify-0.4.0-windows-x64
+          path: |
+            dist/CampusFileVerify
+            dist/cfv-credential
+            dist/README.md
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.md
+          if-no-files-found: error

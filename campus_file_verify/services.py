@@ -243,7 +243,6 @@ class VerificationService:
             registration,
             Path(registration.file_path),
             started=started,
-            now=now,
             verified_at=format_timestamp(now),
         )
 
@@ -267,7 +266,6 @@ class VerificationService:
             registration,
             Path(file_path),
             started=started,
-            now=now,
             verified_at=format_timestamp(now),
         )
 
@@ -277,7 +275,6 @@ class VerificationService:
         current_path: Path,
         *,
         started: float,
-        now: datetime | None,
         verified_at: str,
     ) -> VerificationOutcome:
         content_result, signature_result, error_reason = self._evaluate(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,7 +46,14 @@ class AppPaths:
     @classmethod
     def default(cls) -> "AppPaths":
         configured = os.environ.get(ENV_DATA_DIR)
-        data_dir = Path(configured) if configured else PROJECT_ROOT / "data"
+        if configured:
+            data_dir = Path(configured)
+        elif getattr(sys, "frozen", False):
+            # 打包后的便携程序：默认把数据放在 exe 同级的 data，不写进
+            # PyInstaller 内部解包目录，便于备份、迁移和演示脚本指定目录。
+            data_dir = Path(sys.executable).resolve().parent / "data"
+        else:
+            data_dir = PROJECT_ROOT / "data"
         abe_configured = os.environ.get(ENV_ABE_DATA_DIR)
         dist_configured = os.environ.get(ENV_DIST_DIR)
         return cls(

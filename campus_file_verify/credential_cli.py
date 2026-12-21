@@ -12,7 +12,6 @@ from pathlib import Path
 
 from .credential_service import CredentialService
 from .errors import AppError
-from .verification_credentials import CREDENTIAL_EXTENSION
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -38,6 +37,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--overwrite",
         action="store_true",
         help="显式替换已有凭证文件",
+    )
+
+    export = subparsers.add_parser(
+        "export-public-key",
+        help="导出当前本地签名公钥 PEM，供验证者独立核对和信任",
+    )
+    export.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="签名身份所在的数据目录；省略时使用本机默认数据目录",
+    )
+    export.add_argument("--out", type=Path, required=True, help="公钥 PEM 输出路径")
+    export.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="显式替换已有公钥文件",
     )
 
     verify = subparsers.add_parser(
@@ -86,6 +102,31 @@ def _issue(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export_public_key(args: argparse.Namespace) -> int:
+    from .bootstrap import build_application
+    from .config import AppPaths
+
+    paths = AppPaths(args.data_dir) if args.data_dir is not None else AppPaths.default()
+    try:
+        application = build_application(paths)
+    except Exception as exc:
+        print(f"无法初始化签名身份：{exc}", file=sys.stderr)
+        return 1
+    try:
+        target = application.key_manager.export_active_public_key(
+            args.out,
+            overwrite=args.overwrite,
+        )
+    except (AppError, OSError) as exc:
+        print(f"导出签名公钥失败：{exc}", file=sys.stderr)
+        return 1
+    print("签名公钥已导出。")
+    print(f"当前公钥标识：{application.active_key.key_id}")
+    print(f"输出文件：{target}")
+    print("请通过独立可信渠道把该公钥交给验证者；不要仅凭凭证内提供的信息信任公钥。")
+    return 0
+
+
 def _verify(args: argparse.Namespace) -> int:
     service = CredentialService()
     try:
@@ -120,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "issue":
         return _issue(args)
+    if args.command == "export-public-key":
+        return _export_public_key(args)
     if args.command == "verify":
         return _verify(args)
     return 2

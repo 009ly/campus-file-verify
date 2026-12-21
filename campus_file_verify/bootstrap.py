@@ -9,6 +9,7 @@ from .abe.service import AbeService
 from .abe.store import AbeStore
 from .abe.errors import ABEStoreError
 from .config import AppPaths
+from .credential_service import CredentialService
 from .database import Database
 from .keys import KeyManager
 from .models import KeyRecord
@@ -35,6 +36,7 @@ class Application:
     active_key: KeyRecord
     registration_service: RegistrationService
     verification_service: VerificationService
+    credential_service: CredentialService
     abe: AbeApplication
 
 
@@ -87,5 +89,8 @@ def build_application(paths: AppPaths | None = None) -> Application:
         active_key=active_key,
         registration_service=RegistrationService(database, key_manager),
         verification_service=VerificationService(database),
+        credential_service=CredentialService(
+            signer_provider=key_manager.get_signer,
+        ),
         abe=abe,
     )

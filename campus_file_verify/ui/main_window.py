@@ -16,6 +16,7 @@ from ..config import AppPaths
 from ..errors import AppError
 from ..keys import SigningKeyState
 from ..models import Registration, VerificationOutcome
+from ..verification_credentials import CREDENTIAL_EXTENSION
 from . import theme
 from .dialogs import HistoryDialog, RegistrationDetailDialog
 
@@ -286,16 +287,33 @@ class MainWindow:
             sticky="ew",
             pady=(8, 0),
         )
+        credential_row = ttk.Frame(card)
+        credential_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        credential_row.grid_columnconfigure(0, weight=1)
+        credential_row.grid_columnconfigure(1, weight=1)
+        self.generate_credential_button = ttk.Button(
+            credential_row,
+            text="生成验证凭证…",
+            command=self._generate_verification_credential,
+        )
+        self.generate_credential_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.verify_credential_button = ttk.Button(
+            credential_row,
+            text="验证凭证…",
+            command=self._verify_offline_credential,
+        )
+        self.verify_credential_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         self.action_hint = ttk.Label(
             card,
             text="核对会按登记路径重新读取当前文件；每次核对都会追加一条记录。"
-            "“安全发送”会先核对当前文件摘要，再带入 ABE 加密发布。",
+            "“安全发送”会先核对当前文件摘要，再带入 ABE 加密发布。"
+            "验证凭证可脱离本地数据库离线验证文件内容；签名公钥必须另行独立提供。",
             style="Muted.Card.TLabel",
             wraplength=360,
             justify="left",
         )
-        self.action_hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.action_hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
         card.bind(
             "<Configure>",
             lambda event: self._update_wraplength(event, self.selection_label, self.action_hint),
@@ -759,6 +777,161 @@ class MainWindow:
             parent=self.root,
         )
 
+    def _generate_verification_credential(self) -> None:
+        record = self._selected_registration()
+        open_options: dict[str, Any] = {
+            "parent": self.root,
+            "title": "选择需要签发验证凭证的文件",
+            "filetypes": [("所有文件", "*.*")],
+        }
+        if record is not None and Path(record.file_path).is_file():
+            open_options["initialdir"] = str(Path(record.file_path).parent)
+            open_options["initialfile"] = Path(record.file_path).name
+        chosen = filedialog.askopenfilename(**open_options)
+        if not chosen:
+            return
+        source = Path(chosen)
+        target_chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="保存文件验证凭证",
+            initialdir=str(source.parent),
+            initialfile=f"{source.stem}{CREDENTIAL_EXTENSION}",
+            defaultextension=CREDENTIAL_EXTENSION,
+            filetypes=[("文件验证凭证", "*.cfvverify"), ("所有文件", "*.*")],
+        )
+        if not target_chosen:
+            return
+        target = Path(target_chosen)
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "确认替换验证凭证",
+            "目标文件已存在。是否替换该验证凭证文件？",
+            parent=self.root,
+        ):
+            return
+
+        def task():
+            return self.app.credential_service.issue_file(
+                source,
+                target,
+                overwrite=overwrite,
+            )
+
+        def on_success(result) -> None:
+            self._update_status(
+                f"验证凭证已生成：{result.credential.credential_id[:16]}…"
+            )
+            messagebox.showinfo(
+                "验证凭证已生成",
+                "文件验证凭证已签发。\n\n"
+                f"凭证编号：{result.credential.credential_id}\n"
+                f"文件：{result.credential.file_name}\n"
+                f"文件大小：{result.credential.file_size} 字节\n"
+                f"文件 SHA-256：{result.credential.file_sha256}\n"
+                f"签名者公钥指纹：{result.credential.signer_key_id}\n"
+                f"保存位置：{result.path}\n\n"
+                "凭证不包含签名公钥；请将你的签名公钥通过独立可信渠道交给"
+                "验证者并核对指纹。凭证中的创建时间不是可信时间戳。",
+                parent=self.root,
+            )
+
+        def on_error(exc: Exception) -> None:
+            self._update_status("生成验证凭证失败。")
+            if isinstance(exc, (AppError, OSError)):
+                messagebox.showerror("生成验证凭证失败", str(exc), parent=self.root)
+            else:
+                self._show_unexpected("生成验证凭证", exc)
+
+        self._run_background(
+            "正在计算文件摘要并生成验证凭证…",
+            task,
+            on_success=on_success,
+            on_error=on_error,
+        )
+
+    def _verify_offline_credential(self) -> None:
+        credential_chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择文件验证凭证",
+            filetypes=[("文件验证凭证", "*.cfvverify"), ("所有文件", "*.*")],
+        )
+        if not credential_chosen:
+            return
+        credential_path = Path(credential_chosen)
+        file_chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择待验证的文件",
+            initialdir=str(credential_path.parent),
+            filetypes=[("所有文件", "*.*")],
+        )
+        if not file_chosen:
+            return
+        target_path = Path(file_chosen)
+        key_chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择独立可信的签名公钥 PEM",
+            filetypes=[("RSA 公钥 PEM", "*.pem"), ("所有文件", "*.*")],
+        )
+        if not key_chosen:
+            return
+        trusted_key_path = Path(key_chosen)
+
+        def task():
+            return self.app.credential_service.verify_file(
+                credential_path,
+                target_path,
+                trusted_key_path,
+            )
+
+        def on_success(result) -> None:
+            if result.ok:
+                self._update_status("验证凭证校验通过：签名和文件摘要均一致。")
+                messagebox.showinfo(
+                    "验证凭证通过",
+                    "文件验证凭证与目标文件校验通过。\n\n"
+                    f"凭证编号：{result.credential.credential_id}\n"
+                    f"声明文件名：{result.credential.file_name}\n"
+                    f"可信公钥指纹：{result.trusted_public_key_id}\n"
+                    f"文件大小：{result.actual_size} 字节\n"
+                    f"文件 SHA-256：{result.actual_sha256}\n\n"
+                    "可信公钥指纹与凭证签名者一致，凭证签名验证通过，"
+                    "目标文件大小和摘要一致。凭证声明时间不是可信时间戳。",
+                    parent=self.root,
+                )
+            else:
+                self._update_status("验证凭证未通过：文件与凭证声明不一致。")
+                if not result.file_exists:
+                    detail = "目标文件不存在或不是普通文件。"
+                else:
+                    detail = (
+                        f"目标文件大小一致：{'是' if result.size_matches else '否'}\n"
+                        f"目标文件摘要一致：{'是' if result.sha256_matches else '否'}\n"
+                        f"凭证声明 SHA-256：{result.credential.file_sha256}\n"
+                        f"实际文件 SHA-256：{result.actual_sha256}"
+                    )
+                messagebox.showwarning(
+                    "验证凭证未通过",
+                    "可信公钥指纹与凭证签名者一致，凭证签名验证通过；"
+                    "但目标文件无法与凭证声明匹配。\n\n"
+                    + detail
+                    + "\n\n请确认选择了正确的文件和凭证。",
+                    parent=self.root,
+                )
+
+        def on_error(exc: Exception) -> None:
+            self._update_status("验证凭证失败。")
+            if isinstance(exc, (AppError, OSError)):
+                messagebox.showerror("验证凭证失败", str(exc), parent=self.root)
+            else:
+                self._show_unexpected("验证凭证", exc)
+
+        self._run_background(
+            "正在离线验证凭证签名与文件摘要…",
+            task,
+            on_success=on_success,
+            on_error=on_error,
+        )
+
     def _open_abe(
         self,
         *,
@@ -938,6 +1111,8 @@ class MainWindow:
                 self.history_button,
                 self.detail_button,
                 self.send_button,
+                self.generate_credential_button,
+                self.verify_credential_button,
             ):
                 button.state(["disabled"])
             self.abe_button.configure(state="disabled")
@@ -948,7 +1123,13 @@ class MainWindow:
                 self.register_button.state(["disabled"])
             else:
                 self.register_button.state(["!disabled"])
-            for button in (self.verify_button, self.history_button, self.detail_button):
+            for button in (
+                self.verify_button,
+                self.history_button,
+                self.detail_button,
+                self.generate_credential_button,
+                self.verify_credential_button,
+            ):
                 button.state(["!disabled"])
             self.abe_button.configure(state="normal")
             self.export_public_key_button.configure(state="normal")

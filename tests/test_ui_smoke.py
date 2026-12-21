@@ -672,6 +672,86 @@ def test_abe_window_full_background_workflow(
     window.top.destroy()
 
 
+def test_main_window_generates_and_verifies_offline_credential(
+    application: Application,
+    sample_file: Path,
+    tk_root: tk.Tk,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    public_key_file = tmp_path / "signer.pub.pem"
+    application.key_manager.export_active_public_key(public_key_file)
+    credential_file = tmp_path / "credential.cfvverify"
+    infos: list[tuple[str, str]] = []
+    errors: list[tuple[str, str]] = []
+    warnings: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showerror",
+        lambda title, message, **kwargs: errors.append((title, message)),
+    )
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: warnings.append((title, message)),
+    )
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "askyesno",
+        lambda *args, **kwargs: True,
+    )
+
+    def fake_open(**kwargs) -> str:
+        title = str(kwargs.get("title", ""))
+        if "签发验证凭证" in title:
+            return str(sample_file)
+        if "文件验证凭证" in title:
+            return str(credential_file)
+        if "待验证的文件" in title:
+            return str(sample_file)
+        if "可信的签名公钥" in title:
+            return str(public_key_file)
+        raise AssertionError(f"unexpected open title: {title}")
+
+    def fake_save(**kwargs) -> str:
+        if "文件验证凭证" in str(kwargs.get("title", "")):
+            return str(credential_file)
+        raise AssertionError(f"unexpected save title: {kwargs.get('title')}")
+
+    monkeypatch.setattr(
+        main_window_module.filedialog,
+        "askopenfilename",
+        fake_open,
+    )
+    monkeypatch.setattr(
+        main_window_module.filedialog,
+        "asksaveasfilename",
+        fake_save,
+    )
+
+    window = MainWindow(tk_root, application)
+    window._generate_verification_credential()
+    _wait_main_idle(tk_root, window)
+    assert credential_file.is_file()
+    assert any(title == "验证凭证已生成" for title, _ in infos)
+    assert "不包含签名公钥" in infos[-1][1]
+    assert not errors
+
+    infos.clear()
+    window._verify_offline_credential()
+    _wait_main_idle(tk_root, window)
+    assert not errors
+    assert not warnings
+    assert any(title == "验证凭证通过" for title, _ in infos)
+    assert any("可信公钥指纹与凭证签名者一致" in message for _, message in infos)
+
+
 def test_main_window_secure_send_prefills_after_integrity_check(
     application: Application,
     sample_file,

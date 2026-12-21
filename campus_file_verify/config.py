@@ -98,14 +98,33 @@ class AppPaths:
     def abe_public_parameters_manifest_path(self) -> Path:
         return self.abe_data_dir / "public-parameters.json"
 
+    @property
+    def snapshots_dir(self) -> Path:
+        """本地文件版本历史加密快照目录。"""
+        return self.data_dir / "snapshots"
+
+    @property
+    def snapshot_vault_path(self) -> Path:
+        """快照加密密钥的 OS 保管库文件。"""
+        return self.keys_dir / "snapshot-vault.json"
+
+    @property
+    def tmp_dir(self) -> Path:
+        """受限的临时物化目录（历史版本发送/预览）；启动时可清理残留。"""
+        return self.data_dir / "tmp"
+
     def ensure(self) -> None:
-        """创建应用数据目录、签名密钥目录和 ABE 数据目录。"""
+        """创建应用数据目录、签名密钥、ABE 数据、快照和受限临时目录。"""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.keys_dir.mkdir(parents=True, exist_ok=True)
         self.abe_data_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
         try:
             # Windows 对 chmod 的支持有限；在 POSIX 平台上收紧目录权限。
             os.chmod(self.keys_dir, 0o700)
             os.chmod(self.abe_data_dir, 0o700)
+            os.chmod(self.snapshots_dir, 0o700)
+            os.chmod(self.tmp_dir, 0o700)
         except OSError:
             pass

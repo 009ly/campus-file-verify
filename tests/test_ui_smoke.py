@@ -18,6 +18,7 @@ from campus_file_verify.crypto import load_public_key, public_key_fingerprint
 from campus_file_verify.ui import abe_window as abe_window_module
 from campus_file_verify.ui import main_window as main_window_module
 from campus_file_verify.ui import theme
+from campus_file_verify.ui import workbench_window as workbench_window_module
 from campus_file_verify.ui.abe_window import AbeWindow
 from campus_file_verify.ui.dialogs import HistoryDialog, RegistrationDetailDialog
 from campus_file_verify.ui.main_window import MainWindow
@@ -750,6 +751,150 @@ def test_main_window_generates_and_verifies_offline_credential(
     assert not warnings
     assert any(title == "验证凭证通过" for title, _ in infos)
     assert any("可信公钥指纹与凭证签名者一致" in message for _, message in infos)
+
+
+def test_main_window_opens_workbench_and_lists_versions(
+    application: Application,
+    sample_file: Path,
+    tk_root: tk.Tk,
+) -> None:
+    first = application.registration_service.register_file(sample_file)
+    sample_file.write_bytes(b"workbench second version\n")
+    second = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    window._open_workbench()
+    tk_root.update_idletasks()
+    workbench = window._workbench_window
+    assert workbench is not None
+    assert len(workbench.document_tree.get_children()) == 1
+    assert len(workbench.version_tree.get_children()) == 2
+    selected = workbench.version_tree.selection()
+    assert selected
+    values = workbench.version_tree.item(selected[0], "values")
+    assert values[0] == "v2"
+    assert values[2] == second.digest
+    assert "SHA-256" in workbench.details_var.get()
+    assert first.id != second.id
+
+    workbench._on_close()
+    tk_root.update()
+    assert window._workbench_window is None
+
+
+def test_workbench_sends_historical_version_with_temporary_snapshot(
+    application: Application,
+    sample_file: Path,
+    tk_root: tk.Tk,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    window._open_workbench()
+    tk_root.update_idletasks()
+    workbench = window._workbench_window
+    assert workbench is not None
+    version = workbench._selected_version()
+    assert version is not None
+    workbench._send_selected_version()
+    _wait_main_idle(tk_root, window)
+
+    abe = window._abe_window
+    assert abe is not None
+    temporary = abe._temporary_source_path
+    assert temporary is not None
+    assert temporary.is_file()
+    assert temporary.parent == application.paths.tmp_dir.resolve()
+    assert abe.sender_file_var.get() == str(temporary)
+    assert "历史快照临时副本" in abe.sender_source_var.get()
+    assert abe.source_verify_path is not None
+    outcome = abe.source_verify_path(record.id, temporary)
+    assert outcome.content_result == "一致"
+    assert outcome.signature_result == "通过"
+
+    abe._on_close()
+    tk_root.update()
+    assert window._abe_window is None
+    assert not temporary.exists()
+    workbench._on_close()
+    tk_root.update()
+    assert window._workbench_window is None
+
+
+def test_workbench_registers_and_restores_versions_through_ui(
+    application: Application,
+    sample_file: Path,
+    tk_root: tk.Tk,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = application.registration_service.register_file(sample_file)
+    second_source = tmp_path / "第二版.txt"
+    second_source.write_bytes(b"workbench new version content\n")
+    messages: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        workbench_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: messages.append((title, message)),
+    )
+    monkeypatch.setattr(
+        workbench_window_module.messagebox,
+        "showerror",
+        lambda title, message, **kwargs: messages.append((title, message)),
+    )
+    monkeypatch.setattr(
+        workbench_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: messages.append((title, message)),
+    )
+
+    window = MainWindow(tk_root, application)
+    window._open_workbench()
+    tk_root.update_idletasks()
+    workbench = window._workbench_window
+    assert workbench is not None
+
+    monkeypatch.setattr(
+        workbench_window_module.filedialog,
+        "askopenfilename",
+        lambda **kwargs: str(second_source),
+    )
+    workbench.version_note_var.set("工作台登记的第二版")
+    workbench._register_new_version()
+    _wait_main_idle(tk_root, window)
+    assert len(workbench.version_tree.get_children()) == 2
+    second_version = workbench._selected_version()
+    assert second_version is not None
+    assert second_version.version_number == 2
+    assert second_version.note == "工作台登记的第二版"
+    assert any(title == "新版本已登记" for title, _ in messages)
+
+    first_version_iid = next(
+        iid
+        for iid in workbench.version_tree.get_children()
+        if workbench.version_tree.item(iid, "values")[0] == "v1"
+    )
+    workbench.version_tree.selection_set(first_version_iid)
+    workbench._on_version_select()
+    restore_target = tmp_path / "恢复出的第一版.txt"
+    monkeypatch.setattr(
+        workbench_window_module.filedialog,
+        "asksaveasfilename",
+        lambda **kwargs: str(restore_target),
+    )
+    workbench._restore_selected_version()
+    _wait_main_idle(tk_root, window)
+    assert restore_target.read_bytes() == sample_file.read_bytes()
+    assert len(workbench.version_tree.get_children()) == 3
+    restored = workbench._selected_version()
+    assert restored is not None
+    assert restored.version_number == 3
+    assert restored.origin == "restored"
+    assert restored.restored_from_version_id == first.id
+    assert any(title == "历史版本恢复完成" for title, _ in messages)
+
+    workbench._on_close()
+    tk_root.update()
+    assert window._workbench_window is None
+    assert application.database.get_registration(first.id) is not None
 
 
 def test_main_window_secure_send_prefills_after_integrity_check(

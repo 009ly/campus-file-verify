@@ -21,6 +21,7 @@ from .crypto import (
 )
 from .database import Database
 from .errors import (
+    DatabaseError,
     FileReadError,
     KeyUnavailableError,
     RegistrationError,
@@ -30,6 +31,8 @@ from .errors import (
 )
 from .keys import KeyManager
 from .models import Registration, VerificationOutcome
+from .pathkeys import file_path_key
+from .snapshots import SnapshotStore
 from .timeutil import format_timestamp
 
 CONTENT_SAME = "一致"
@@ -73,20 +76,31 @@ def _compose_message(content_result: str, signature_result: str, reason: str) ->
 class RegistrationService:
     """FR-01：登记定稿并生成数字签名。"""
 
-    def __init__(self, database: Database, key_manager: KeyManager) -> None:
+    def __init__(
+        self,
+        database: Database,
+        key_manager: KeyManager,
+        snapshot_store: SnapshotStore | None = None,
+    ) -> None:
         self.database = database
         self.key_manager = key_manager
+        self.snapshot_store = snapshot_store
 
     def register_file(
         self,
         file_path: str | Path,
         *,
         now: datetime | None = None,
+        document_id: int | None = None,
+        note: str = "",
+        restored_from_version_id: int | None = None,
     ) -> Registration:
-        """读取本地文件、计算摘要、签名，并在成功后保存登记记录。
+        """读取本地文件、计算摘要、签名，并保存登记及版本/快照。
 
-        文件读取、签名或数据库写入任一步骤失败都不会产生登记记录。
-        原始文件始终只读。
+        未指定 ``document_id`` 时，同规范化路径的登记自动成为该逻辑文件的
+        新版本；若文件此前没有版本记录则创建新逻辑文件。接入快照存储时，
+        每次登记都会保存真正的加密历史快照。文件读取、签名或数据库写入
+        任一步骤失败都不会产生登记记录或版本记录。原始文件始终只读。
         """
         raw_path = str(file_path).strip()
         if not raw_path:
@@ -105,6 +119,48 @@ class RegistrationService:
 
         if resolved.is_dir():
             raise FileReadError("所选路径不是文件。")
+        if not isinstance(note, str) or len(note) > 1000:
+            raise RegistrationError("版本说明必须是不超过 1000 字符的文本。")
+        if document_id is not None and (
+            not isinstance(document_id, int)
+            or isinstance(document_id, bool)
+            or document_id < 1
+        ):
+            raise RegistrationError("逻辑文件编号不合法。")
+        if document_id is not None:
+            try:
+                if self.database.get_document(document_id) is None:
+                    raise RegistrationError("指定的逻辑文件不存在。")
+            except DatabaseError as exc:
+                raise RegistrationError("读取逻辑文件信息失败。") from exc
+        if restored_from_version_id is not None:
+            if self.snapshot_store is None:
+                raise RegistrationError("当前登记服务未接入版本存储，不能恢复历史版本。")
+            if (
+                not isinstance(restored_from_version_id, int)
+                or isinstance(restored_from_version_id, bool)
+                or restored_from_version_id < 1
+            ):
+                raise RegistrationError("恢复来源版本编号不合法。")
+            try:
+                source_version = self.database.get_document_version(
+                    restored_from_version_id
+                )
+            except DatabaseError as exc:
+                raise RegistrationError("读取恢复来源版本失败。") from exc
+            if source_version is None:
+                raise RegistrationError("恢复来源版本不存在。")
+            if (
+                document_id is not None
+                and source_version.document_id != document_id
+            ):
+                raise RegistrationError("恢复来源版本不属于指定逻辑文件。")
+        if self.snapshot_store is None and (
+            document_id is not None
+            or restored_from_version_id is not None
+            or note
+        ):
+            raise RegistrationError("当前登记服务未接入版本存储。")
 
         try:
             digest = sha256_file(resolved)
@@ -121,18 +177,49 @@ class RegistrationService:
         except Exception as exc:
             raise SigningError("签名生成失败，本次登记未生效。") from exc
 
+        timestamp = format_timestamp(now)
+        if self.snapshot_store is None:
+            try:
+                return self.database.add_registration(
+                    file_name=resolved.name,
+                    file_path=str(resolved),
+                    registered_at=timestamp,
+                    digest=digest,
+                    signature=signature,
+                    algorithm=ALGORITHM,
+                    key_id=key_record.key_id,
+                )
+            except sqlite3.Error as exc:
+                raise RegistrationError("登记信息保存失败，本次登记未生效。") from exc
+
         try:
-            return self.database.add_registration(
+            self.snapshot_store.save_from_file(resolved, digest)
+        except OSError as exc:
+            raise FileReadError("无法保存受保护的历史文件快照。") from exc
+        try:
+            registration, _version = self.database.add_registration_version(
                 file_name=resolved.name,
                 file_path=str(resolved),
-                registered_at=format_timestamp(now),
+                registered_at=timestamp,
                 digest=digest,
                 signature=signature,
                 algorithm=ALGORITHM,
                 key_id=key_record.key_id,
+                note=note,
+                origin=(
+                    "restored"
+                    if restored_from_version_id is not None
+                    else "registered"
+                ),
+                restored_from_version_id=restored_from_version_id,
+                document_id=document_id,
+                path_key=file_path_key(resolved),
             )
-        except sqlite3.Error as exc:
-            raise RegistrationError("登记信息保存失败，本次登记未生效。") from exc
+            return registration
+        except (DatabaseError, sqlite3.Error) as exc:
+            raise RegistrationError(
+                "登记信息或文件版本保存失败，本次登记未生效。"
+            ) from exc
 
 
 class VerificationService:
@@ -149,13 +236,54 @@ class VerificationService:
     ) -> VerificationOutcome:
         """按登记路径重新读取文件并核对；无论如何都尝试追加核对日志。"""
         started = time.perf_counter()
-        verified_at = format_timestamp(now)
-
         registration = self.database.get_registration(registration_id)
         if registration is None:
             raise RegistrationNotFoundError("指定的登记记录不存在。")
+        return self._verify_provided_path(
+            registration,
+            Path(registration.file_path),
+            started=started,
+            now=now,
+            verified_at=format_timestamp(now),
+        )
 
-        content_result, signature_result, error_reason = self._evaluate(registration)
+    def verify_path(
+        self,
+        registration_id: int,
+        file_path: str | Path,
+        *,
+        now: datetime | None = None,
+    ) -> VerificationOutcome:
+        """用指定路径内容核对某条登记记录，并记录核对日志。
+
+        用于从历史版本快照物化出的临时文件或受控副本；仍使用登记中保存的
+        摘要/公钥验证，不修改登记记录的原路径。
+        """
+        started = time.perf_counter()
+        registration = self.database.get_registration(registration_id)
+        if registration is None:
+            raise RegistrationNotFoundError("指定的登记记录不存在。")
+        return self._verify_provided_path(
+            registration,
+            Path(file_path),
+            started=started,
+            now=now,
+            verified_at=format_timestamp(now),
+        )
+
+    def _verify_provided_path(
+        self,
+        registration: Registration,
+        current_path: Path,
+        *,
+        started: float,
+        now: datetime | None,
+        verified_at: str,
+    ) -> VerificationOutcome:
+        content_result, signature_result, error_reason = self._evaluate(
+            registration,
+            current_path,
+        )
         message = _compose_message(content_result, signature_result, error_reason)
         duration_ms = max(0, round((time.perf_counter() - started) * 1000))
 
@@ -187,8 +315,16 @@ class VerificationService:
             log_error=log_error,
         )
 
-    def _evaluate(self, registration: Registration) -> tuple[str, str, str]:
-        current_path = Path(registration.file_path)
+    def _evaluate(
+        self,
+        registration: Registration,
+        current_path: Path | None = None,
+    ) -> tuple[str, str, str]:
+        current_path = (
+            Path(registration.file_path)
+            if current_path is None
+            else Path(current_path)
+        )
         if current_path.is_dir():
             reason = "登记路径当前指向文件夹，无法读取文件。请检查文件位置。"
             return NOT_EXECUTED, NOT_EXECUTED, reason

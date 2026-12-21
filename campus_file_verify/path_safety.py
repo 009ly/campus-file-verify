@@ -60,6 +60,8 @@ def protected_local_paths(paths: AppPaths) -> tuple[Path, ...]:
             paths.abe_data_dir,
             paths.keys_dir,
             paths.db_path,
+            paths.snapshots_dir,
+            paths.tmp_dir,
         )
     )
 

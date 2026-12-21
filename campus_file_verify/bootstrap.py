@@ -11,9 +11,11 @@ from .abe.errors import ABEStoreError
 from .config import AppPaths
 from .credential_service import CredentialService
 from .database import Database
+from .documents import DocumentService
 from .keys import KeyManager
 from .models import KeyRecord
 from .services import RegistrationService, VerificationService
+from .snapshots import SnapshotStore
 
 
 @dataclass(frozen=True)
@@ -34,8 +36,10 @@ class Application:
     database: Database
     key_manager: KeyManager
     active_key: KeyRecord
+    snapshot_store: SnapshotStore
     registration_service: RegistrationService
     verification_service: VerificationService
+    document_service: DocumentService
     credential_service: CredentialService
     abe: AbeApplication
 
@@ -50,6 +54,19 @@ def build_application(paths: AppPaths | None = None) -> Application:
 
     key_manager = KeyManager(paths, database)
     active_key = key_manager.ensure_active_key()
+    snapshot_store = SnapshotStore(paths)
+    registration_service = RegistrationService(
+        database,
+        key_manager,
+        snapshot_store,
+    )
+    verification_service = VerificationService(database)
+    document_service = DocumentService(
+        paths,
+        database,
+        snapshot_store,
+        registration_service,
+    )
 
     abe_store = AbeStore(paths.abe_db_path)
     abe_store.initialize()
@@ -87,8 +104,10 @@ def build_application(paths: AppPaths | None = None) -> Application:
         database=database,
         key_manager=key_manager,
         active_key=active_key,
-        registration_service=RegistrationService(database, key_manager),
-        verification_service=VerificationService(database),
+        snapshot_store=snapshot_store,
+        registration_service=registration_service,
+        verification_service=verification_service,
+        document_service=document_service,
         credential_service=CredentialService(
             signer_provider=key_manager.get_signer,
         ),

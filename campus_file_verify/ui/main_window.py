@@ -33,6 +33,7 @@ class MainWindow:
         self._pending_path: Path | None = None
         self._registrations: dict[str, Registration] = {}
         self._abe_window = None
+        self._workbench_window = None
         self.send_button = None
         self._busy = False
         self._progress_queue: queue_module.Queue | None = None
@@ -133,6 +134,22 @@ class MainWindow:
             font=(self.family, 9, "bold"),
         )
         self.abe_button.pack(anchor="e", pady=(8, 0))
+        self.workbench_button = tk.Button(
+            right,
+            text="文件工作台",
+            command=self._open_workbench,
+            bg="#24476f",
+            fg="#dce8f6",
+            activebackground="#315888",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=(self.family, 9),
+        )
+        self.workbench_button.pack(anchor="e", pady=(6, 0))
         self.export_public_key_button = tk.Button(
             right,
             text="导出签名公钥…",
@@ -524,14 +541,21 @@ class MainWindow:
             self.path_var.set(FILE_PLACEHOLDER)
             self.register_button.state(["disabled"])
             self._load_registrations(select_id=record.id)
+            version = self.app.database.get_version_by_registration(record.id)
+            version_text = (
+                f"版本 v{version.version_number}"
+                if version is not None
+                else "新版本"
+            )
             self._update_status(
-                f"登记成功：登记编号 {record.id}，文件“{record.file_name}”。"
+                f"登记成功：登记编号 {record.id}，文件“{record.file_name}”，{version_text}。"
             )
             messagebox.showinfo(
                 "登记成功",
-                "文件已登记并生成数字签名。\n\n"
+                "文件已登记并生成数字签名与加密历史快照。\n\n"
                 f"登记编号：{record.id}\n"
                 f"文件：{record.file_name}\n"
+                f"版本：{version_text}\n"
                 f"SHA-256：{record.digest}",
                 parent=self.root,
             )
@@ -937,6 +961,8 @@ class MainWindow:
         *,
         prefill_source: Path | None = None,
         source_registration_id: int | None = None,
+        source_verify_path: Callable[[int, Path], Any] | None = None,
+        source_is_temporary: bool = False,
     ) -> None:
         from .abe_window import AbeWindow
 
@@ -947,6 +973,8 @@ class MainWindow:
                         self._abe_window._set_sender_prefill(
                             prefill_source,
                             source_registration_id,
+                            source_verify_path=source_verify_path,
+                            temporary=source_is_temporary,
                         )
                         self._abe_window.notebook.select(1)
                     self._abe_window.top.deiconify()
@@ -963,6 +991,8 @@ class MainWindow:
             on_registration_created=self._on_abe_registration_created,
             prefill_source=prefill_source,
             source_registration_id=source_registration_id,
+            source_verify_path=source_verify_path,
+            source_is_temporary=source_is_temporary,
         )
         self._abe_window.top.bind("<Destroy>", self._on_abe_destroyed, add="+")
 
@@ -972,9 +1002,37 @@ class MainWindow:
             f"ABE 收件文件已登记：登记编号 {record.id}，文件“{record.file_name}”。"
         )
 
+    def _open_workbench(self) -> None:
+        from .workbench_window import WorkbenchWindow
+
+        if self._workbench_window is not None:
+            try:
+                if self._workbench_window.top.winfo_exists():
+                    self._workbench_window.top.deiconify()
+                    self._workbench_window.top.lift()
+                    self._workbench_window.top.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        self._workbench_window = WorkbenchWindow(self.root, self)
+        self._workbench_window.top.bind(
+            "<Destroy>",
+            self._on_workbench_destroyed,
+            add="+",
+        )
+
+    def _on_workbench_destroyed(self, event: tk.Event) -> None:
+        window = self._workbench_window
+        if window is not None and event.widget is window.top:
+            self._workbench_window = None
+
     def _on_abe_destroyed(self, event: tk.Event) -> None:
         window = self._abe_window
         if window is not None and event.widget is window.top:
+            try:
+                window._release_temporary_source()
+            except Exception:
+                pass
             self._abe_window = None
 
     def _on_close(self) -> None:
@@ -1032,15 +1090,18 @@ class MainWindow:
         *,
         on_success: Callable[[Any], None],
         on_error: Callable[[Exception], None],
-    ) -> None:
-        """在后台线程执行耗时操作，结果只通过主线程的 after 队列回调。"""
+    ) -> bool:
+        """在后台线程执行耗时操作，结果只通过主线程的 after 队列回调。
+
+        返回是否成功开始后台任务；窗口/工作台可据此维护自己的 busy 状态。
+        """
         if self._busy:
             messagebox.showinfo(
                 "操作进行中",
                 "请等待当前操作完成后再进行下一步操作。",
                 parent=self.root,
             )
-            return
+            return False
         self._busy = True
         self._set_busy(True)
         self._update_status(label)
@@ -1063,6 +1124,7 @@ class MainWindow:
             daemon=True,
         ).start()
         self.root.after(50, self._poll_background)
+        return True
 
     def _poll_background(self) -> None:
         if not self._busy or self._progress_queue is None:
@@ -1116,6 +1178,7 @@ class MainWindow:
             ):
                 button.state(["disabled"])
             self.abe_button.configure(state="disabled")
+            self.workbench_button.configure(state="disabled")
             self.export_public_key_button.configure(state="disabled")
         else:
             self.select_button.state(["!disabled"])
@@ -1132,6 +1195,7 @@ class MainWindow:
             ):
                 button.state(["!disabled"])
             self.abe_button.configure(state="normal")
+            self.workbench_button.configure(state="normal")
             self.export_public_key_button.configure(state="normal")
             self._update_selection_actions()
         try:

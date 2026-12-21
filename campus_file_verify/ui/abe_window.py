@@ -50,6 +50,8 @@ class AbeWindow:
         on_registration_created: Callable[[Any], None] | None = None,
         prefill_source: Path | None = None,
         source_registration_id: int | None = None,
+        source_verify_path: Callable[[int, Path], Any] | None = None,
+        source_is_temporary: bool = False,
     ) -> None:
         self.parent = parent
         self.app = abe_app
@@ -61,6 +63,8 @@ class AbeWindow:
         self.verify_registration = verify_registration
         self.on_registration_created = on_registration_created
         self._sender_source_registration_id = source_registration_id
+        self.source_verify_path: Callable[[int, Path], Any] | None = None
+        self._temporary_source_path: Path | None = None
         self._last_decrypted_result: Any = None
         self._last_decrypted_registered = False
 
@@ -97,7 +101,12 @@ class AbeWindow:
         self._refresh_trust_view()
         self._refresh_history_view()
         if prefill_source is not None:
-            self._set_sender_prefill(prefill_source, source_registration_id)
+            self._set_sender_prefill(
+                prefill_source,
+                source_registration_id,
+                source_verify_path=source_verify_path,
+                temporary=source_is_temporary,
+            )
 
     # --------------------------------------------------------------- 变量
 
@@ -1472,20 +1481,52 @@ class AbeWindow:
         self,
         source: str | Path,
         registration_id: int | None = None,
+        *,
+        source_verify_path: Callable[[int, Path], Any] | None = None,
+        temporary: bool = False,
     ) -> None:
         path = Path(source)
+        self._release_temporary_source(replacement=path)
         self._sender_file_path = path
         self.sender_file_var.set(str(path))
         self.public_name_var.set("")
         self._sender_source_registration_id = registration_id
+        self.source_verify_path = source_verify_path if registration_id is not None else None
+        self._temporary_source_path = path if temporary else None
         if registration_id is not None:
+            suffix = (
+                "历史快照临时副本；发布前会再次核对"
+                if temporary
+                else "发布前会再次核对当前文件"
+            )
             self.sender_source_var.set(
-                f"来源登记：登记编号 {registration_id}（发布前会再次核对当前文件）"
+                f"来源登记：登记编号 {registration_id}（{suffix}）"
             )
         else:
             self.sender_source_var.set("来源登记：未指定（手动选择文件）")
-        self.status_var.set("已从登记记录预填发送文件。")
+        self.status_var.set("已从登记记录预填发送文件。" if registration_id is not None else "已选择待发布文件。")
         self._update_control_states()
+
+    def _release_temporary_source(
+        self,
+        *,
+        replacement: Path | None = None,
+    ) -> None:
+        temp = self._temporary_source_path
+        if temp is None:
+            return
+        if replacement is not None:
+            try:
+                if Path(replacement).resolve() == temp.resolve():
+                    return
+            except (OSError, RuntimeError):
+                pass
+        self._temporary_source_path = None
+        self.source_verify_path = None
+        try:
+            temp.unlink()
+        except OSError:
+            pass
 
     def _choose_sender_file(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -1495,10 +1536,13 @@ class AbeWindow:
         )
         if not chosen:
             return
-        self._sender_file_path = Path(chosen)
+        chosen_path = Path(chosen)
+        self._release_temporary_source(replacement=chosen_path)
+        self._sender_file_path = chosen_path
         self.sender_file_var.set(chosen)
         self.public_name_var.set("")
         self._sender_source_registration_id = None
+        self.source_verify_path = None
         self.sender_source_var.set("来源登记：未指定（手动选择文件）")
         self.status_var.set("已选择待发布文件。")
         self._update_control_states()
@@ -1864,11 +1908,17 @@ class AbeWindow:
 
         def task(progress: ProgressCallback):
             if source_registration_id is not None:
-                if self.verify_registration is None:
+                if self.source_verify_path is not None:
+                    outcome = self.source_verify_path(
+                        source_registration_id,
+                        file_path,
+                    )
+                elif self.verify_registration is not None:
+                    outcome = self.verify_registration(source_registration_id)
+                else:
                     raise ABEServiceError(
                         "来源登记校验服务不可用，已阻止发布；请改从主窗口选择登记记录发起。"
                     )
-                outcome = self.verify_registration(source_registration_id)
                 if (
                     outcome.content_result != "一致"
                     or outcome.signature_result != "通过"
@@ -3219,4 +3269,5 @@ class AbeWindow:
         self.export_password_var.set("")
         self.recipient_key_password_var.set("")
         self._recipient_key_file_path = None
+        self._release_temporary_source()
         self.top.destroy()

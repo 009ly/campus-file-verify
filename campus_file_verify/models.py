@@ -44,6 +44,30 @@ class VerificationLog:
 
 
 @dataclass(frozen=True, slots=True)
+class Document:
+    """一个逻辑文件（可包含多个登记版本）。"""
+
+    id: int
+    title: str
+    path_key: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentVersion:
+    """一个逻辑文件下的具体版本，指向一条登记记录。"""
+
+    id: int
+    document_id: int
+    version_number: int
+    registration_id: int
+    note: str
+    created_at: str
+    origin: str
+    restored_from_version_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class VerificationOutcome:
     """一次核对的结果。
 

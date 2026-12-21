@@ -469,6 +469,9 @@ def test_abe_window_full_background_workflow(
     exported_package = tmp_path / "exported.cfvabe"
     second_distribution = tmp_path / "dist-imported"
     second_distribution.mkdir()
+    recipient_public_key = tmp_path / "recipient.pub.pem"
+    application.key_manager.export_active_public_key(recipient_public_key)
+    receipt_file = tmp_path / "A.cfvreceipt"
 
     errors: list[tuple[str, str]] = []
     infos: list[tuple[str, str]] = []
@@ -497,7 +500,17 @@ def test_abe_window_full_background_workflow(
             return str(key_file)
         if "导出所选密文包" in title:
             return str(exported_package)
+        if "数字签收回执" in title:
+            return str(receipt_file)
         return str(output)
+
+    def fake_ask_open(**kwargs) -> str:
+        title = str(kwargs.get("title", ""))
+        if "接收者签收公钥" in title:
+            return str(recipient_public_key)
+        if "签收回执" in title:
+            return str(receipt_file)
+        raise AssertionError(f"unexpected askopenfilename title: {title}")
 
     monkeypatch.setattr(
         abe_window_module.filedialog,
@@ -513,6 +526,11 @@ def test_abe_window_full_background_workflow(
         abe_window_module.filedialog,
         "askopenfilenames",
         lambda **kwargs: (str(exported_package),),
+    )
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "askopenfilename",
+        fake_ask_open,
     )
 
     created_registrations: list[object] = []
@@ -580,6 +598,7 @@ def test_abe_window_full_background_workflow(
     assert output.read_bytes() == source.read_bytes()
     assert window._last_decrypted_result is not None
     assert window.register_receipt_button.instate(["!disabled"])
+    assert window.receipt_button.instate(["!disabled"])
 
     window._register_decrypted_file()
     _wait_abe_idle(tk_root, window)
@@ -607,6 +626,33 @@ def test_abe_window_full_background_workflow(
         row[0] == "发送者" and row[1] == "本机签名密钥" and row[3] == "可信"
         for row in trust_rows
     )
+
+    # 接收者签收公钥必须独立登记；回执由接收者主动生成，发送者导入后更新签收状态。
+    window._import_trusted_key("recipient")
+    _wait_abe_idle(tk_root, window)
+    trust_rows = [
+        window.trust_tree.item(iid, "values")
+        for iid in window.trust_tree.get_children()
+    ]
+    assert any(
+        row[0] == "接收者"
+        and row[2] == application.active_key.key_id
+        and row[3] == "可信"
+        for row in trust_rows
+    )
+    window._issue_receipt()
+    _wait_abe_idle(tk_root, window)
+    assert receipt_file.is_file()
+    window._import_receipt()
+    _wait_abe_idle(tk_root, window)
+    receipt_rows = [
+        window.receipt_tree.item(iid, "values")
+        for iid in window.receipt_tree.get_children()
+    ]
+    assert len(receipt_rows) == 1
+    assert receipt_rows[0][1] == window._last_decrypted_result.package_id
+    assert receipt_rows[0][2] == application.active_key.key_id
+    assert "已验证签收回执" in window.receipt_status_var.get()
 
     # 通过界面切换到第二个分发目录并导入刚导出的密文包；导入成功后
     # 回调会自动刷新列表。

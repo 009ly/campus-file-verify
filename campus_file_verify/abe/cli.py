@@ -212,6 +212,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     trust_sender_parser.add_argument("--label", default="", help="本地标签")
 
+    trust_recipient_parser = subparsers.add_parser(
+        "trust-recipient",
+        parents=[common],
+        help="登记接收者签收公钥为可信联系人（用于验证签收回执）",
+    )
+    trust_recipient_parser.add_argument(
+        "--public-key", type=Path, required=True, help="接收者签收 RSA 公钥 PEM"
+    )
+    trust_recipient_parser.add_argument("--label", default="", help="本地标签")
+
     trust_list_parser = subparsers.add_parser(
         "trust-list",
         parents=[common],
@@ -219,7 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     trust_list_parser.add_argument(
         "--role",
-        choices=("aa", "sender"),
+        choices=("aa", "sender", "recipient"),
         default=None,
         help="只列出指定角色",
     )
@@ -264,6 +274,24 @@ def _build_parser() -> argparse.ArgumentParser:
         "--overwrite",
         action="store_true",
         help="显式替换已有输出文件",
+    )
+
+    receipt_import_parser = subparsers.add_parser(
+        "receipt-import",
+        parents=[common],
+        help="验证并导入接收者数字签收回执",
+    )
+    receipt_import_parser.add_argument(
+        "--receipt", type=Path, required=True, help=".cfvreceipt 回执文件"
+    )
+
+    receipt_list_parser = subparsers.add_parser(
+        "receipt-list",
+        parents=[common],
+        help="列出本地已导入并验证的签收回执",
+    )
+    receipt_list_parser.add_argument(
+        "--limit", type=int, default=200, help="最多显示数量"
     )
 
     return parser
@@ -516,7 +544,11 @@ def _run_trust(args: argparse.Namespace, *, role: str) -> int:
         role=role,
         label=args.label,
     )
-    role_text = "AA 验签公钥" if role == "aa" else "发送者签名公钥"
+    role_text = {
+        "aa": "AA 验签公钥",
+        "sender": "发送者签名公钥",
+        "recipient": "接收者签收公钥",
+    }.get(role, "签名公钥")
     print(f"{role_text}已登记为可信。")
     print(f"公钥指纹：{record.key_id}")
     print(f"标签：{record.label}")
@@ -531,7 +563,9 @@ def _run_trust_list(args: argparse.Namespace) -> int:
         return 0
     print("角色\t标签\t公钥指纹\t状态\t登记时间")
     for record in records:
-        role_text = "AA" if record.role == "aa" else "发送者"
+        role_text = {"aa": "AA", "sender": "发送者", "recipient": "接收者"}.get(
+            record.role, record.role
+        )
         status_text = "可信" if record.status == "trusted" else "已撤销"
         print(
             f"{role_text}\t{record.label}\t{record.key_id}\t"
@@ -583,6 +617,40 @@ def _run_export_aa_public(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_receipt_import(args: argparse.Namespace) -> int:
+    _paths, _store, _authority, service = _components(args)
+    result = service.import_receipt(args.receipt)
+    print("签收回执已通过验证并导入。" if not result.duplicate else "签收回执此前已导入。")
+    print(f"回执编号：{result.receipt.receipt_id}")
+    print(f"密文包 ID：{result.receipt.package_id}")
+    print(f"发送者公钥指纹：{result.receipt.sender_key_id}")
+    print(f"接收者公钥指纹：{result.receipt.recipient_key_id}")
+    print(f"签收结果：{result.receipt.result}")
+    print(f"声明签收时间：{result.receipt.declared_at}")
+    print(
+        "本机发件摘要/发送者元数据交叉核对："
+        + ("通过" if result.package_metadata_checked else "旧发件记录缺少元数据，未交叉核对")
+    )
+    _print_result_warnings(result)
+    return 0
+
+
+def _run_receipt_list(args: argparse.Namespace) -> int:
+    _paths, _store, _authority, service = _components(args)
+    records = service.list_receipts(limit=args.limit)
+    if not records:
+        print("暂无已导入并验证的签收回执。")
+        return 0
+    print("回执编号\t密文包 ID\t接收者公钥指纹\t声明签收时间\t导入时间")
+    for record in records:
+        print(
+            f"{record.receipt_id}\t{record.package_id}\t"
+            f"{record.recipient_key_id}\t{record.declared_at}\t"
+            f"{record.imported_at}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -605,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_trust(args, role="aa")
         if args.command == "trust-sender":
             return _run_trust(args, role="sender")
+        if args.command == "trust-recipient":
+            return _run_trust(args, role="recipient")
         if args.command == "trust-list":
             return _run_trust_list(args)
         if args.command == "import-signed-public":
@@ -613,6 +683,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run_export_signed_public(args)
         if args.command == "export-aa-public":
             return _run_export_aa_public(args)
+        if args.command == "receipt-import":
+            return _run_receipt_import(args)
+        if args.command == "receipt-list":
+            return _run_receipt_list(args)
     except (ABEError, AppError, OSError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

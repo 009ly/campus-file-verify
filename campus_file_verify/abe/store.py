@@ -16,9 +16,9 @@ from ..crypto import load_public_key, public_key_fingerprint
 from .errors import ABEStoreError
 from ..timeutil import format_timestamp
 
-ABE_DB_VERSION = 2
+ABE_DB_VERSION = 3
 
-TRUST_ROLES = {"aa", "sender"}
+TRUST_ROLES = {"aa", "sender", "recipient"}
 HISTORY_DIRECTIONS = {"send", "receive"}
 HISTORY_STATES = {"published", "decrypted", "registered", "failed"}
 
@@ -38,6 +38,8 @@ EVENT_TYPES = {
     "public_params_import",
     "public_params_export",
     "trust_import",
+    "receipt_issue",
+    "receipt_import",
 }
 
 RESULT_SUCCESS = "success"
@@ -57,6 +59,11 @@ ERROR_CATEGORIES = {
     "signer_untrusted",
     "signer_revoked",
     "unsigned_package",
+    "receipt_invalid",
+    "receipt_untrusted",
+    "receipt_revoked",
+    "receipt_package_mismatch",
+    "receipt_conflict",
     "io_error",
     "output_error",
     "wrong_password",
@@ -66,7 +73,42 @@ ERROR_CATEGORIES = {
     "unknown",
 }
 
-_SCHEMA = """
+_TRUSTED_SIGNERS_TABLE = """
+CREATE TABLE IF NOT EXISTS trusted_signers (
+    key_id          TEXT NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('aa', 'sender', 'recipient')),
+    label           TEXT NOT NULL DEFAULT '',
+    public_key_pem  TEXT NOT NULL,
+    added_at        TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('trusted', 'revoked')),
+    PRIMARY KEY (key_id, role)
+);
+"""
+
+_PACKAGE_RECEIPTS_TABLE = """
+CREATE TABLE IF NOT EXISTS package_receipts (
+    receipt_id          TEXT PRIMARY KEY
+                        CHECK (length(receipt_id) = 32 AND receipt_id NOT GLOB '*[^0-9a-f]*'),
+    package_id          TEXT NOT NULL
+                        CHECK (length(package_id) = 32 AND package_id NOT GLOB '*[^0-9a-f]*'),
+    file_sha256         TEXT NOT NULL
+                        CHECK (length(file_sha256) = 64 AND file_sha256 NOT GLOB '*[^0-9a-f]*'),
+    sender_key_id       TEXT NOT NULL
+                        CHECK (length(sender_key_id) = 64 AND sender_key_id NOT GLOB '*[^0-9a-f]*'),
+    recipient_key_id    TEXT NOT NULL
+                        CHECK (length(recipient_key_id) = 64 AND recipient_key_id NOT GLOB '*[^0-9a-f]*'),
+    result              TEXT NOT NULL CHECK (result IN ('received')),
+    declared_at         TEXT NOT NULL,
+    imported_at         TEXT NOT NULL,
+    receipt_sha256      TEXT NOT NULL
+                        CHECK (length(receipt_sha256) = 64 AND receipt_sha256 NOT GLOB '*[^0-9a-f]*'),
+    signature_algorithm TEXT NOT NULL,
+    signature           TEXT NOT NULL,
+    receipt_json        TEXT NOT NULL
+);
+"""
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS abe_systems (
     id              INTEGER PRIMARY KEY CHECK (id = 1),
     params_id       TEXT NOT NULL,
@@ -108,15 +150,7 @@ CREATE TABLE IF NOT EXISTS settings (
     value  TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS trusted_signers (
-    key_id          TEXT NOT NULL,
-    role            TEXT NOT NULL CHECK (role IN ('aa', 'sender')),
-    label           TEXT NOT NULL DEFAULT '',
-    public_key_pem  TEXT NOT NULL,
-    added_at        TEXT NOT NULL,
-    status          TEXT NOT NULL CHECK (status IN ('trusted', 'revoked')),
-    PRIMARY KEY (key_id, role)
-);
+{_TRUSTED_SIGNERS_TABLE}
 
 CREATE TABLE IF NOT EXISTS distribution_history (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,11 +159,24 @@ CREATE TABLE IF NOT EXISTS distribution_history (
     package_id      TEXT NOT NULL,
     state           TEXT NOT NULL,
     registration_id INTEGER,
-    error_category  TEXT NOT NULL DEFAULT ''
+    error_category  TEXT NOT NULL DEFAULT '',
+    sender_key_id   TEXT NOT NULL DEFAULT '',
+    file_sha256     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_distribution_history_time
     ON distribution_history(occurred_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_distribution_history_package
+    ON distribution_history(package_id, direction, id DESC);
+
+{_PACKAGE_RECEIPTS_TABLE}
+
+CREATE INDEX IF NOT EXISTS idx_package_receipts_imported
+    ON package_receipts(imported_at DESC, receipt_id);
+
+CREATE INDEX IF NOT EXISTS idx_package_receipts_package
+    ON package_receipts(package_id, imported_at DESC);
 """
 
 
@@ -183,6 +230,24 @@ class DistributionHistoryRecord:
     state: str
     registration_id: int | None
     error_category: str
+    sender_key_id: str = ""
+    file_sha256: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PackageReceiptRecord:
+    receipt_id: str
+    package_id: str
+    file_sha256: str
+    sender_key_id: str
+    recipient_key_id: str
+    result: str
+    declared_at: str
+    imported_at: str
+    receipt_sha256: str
+    signature_algorithm: str
+    signature: str
+    receipt_json: str
 
 
 class AbeStore:
@@ -215,11 +280,54 @@ class AbeStore:
                         "ABE 本地数据库版本高于当前程序支持的版本，请升级程序或恢复备份。"
                     )
                 connection.executescript(_SCHEMA)
+                if version < 3:
+                    # 迁移步骤（角色约束重建、历史表补列）作为一个事务执行；
+                    # _SCHEMA 已经用 IF NOT EXISTS 创建了缺失的新表。
+                    if not connection.in_transaction:
+                        connection.execute("BEGIN IMMEDIATE")
+                    self._migrate_to_v3(connection)
                 connection.execute(f"PRAGMA user_version = {ABE_DB_VERSION}")
         except ABEStoreError:
             raise
         except sqlite3.Error as exc:
             raise ABEStoreError("无法初始化 ABE 本地数据库。") from exc
+
+    @staticmethod
+    def _migrate_to_v3(connection: sqlite3.Connection) -> None:
+        """从 v1/v2 升级到 v3：信任角色增加接收者，历史表补发布元数据。"""
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'trusted_signers'"
+        ).fetchone()
+        table_sql = str(row["sql"]) if row is not None and row["sql"] else ""
+        if table_sql and "'recipient'" not in table_sql:
+            connection.execute(
+                "ALTER TABLE trusted_signers RENAME TO trusted_signers_v2_old"
+            )
+            connection.execute(_TRUSTED_SIGNERS_TABLE.replace("IF NOT EXISTS ", ""))
+            connection.execute(
+                """
+                INSERT INTO trusted_signers
+                    (key_id, role, label, public_key_pem, added_at, status)
+                SELECT key_id, role, label, public_key_pem, added_at, status
+                FROM trusted_signers_v2_old
+                """
+            )
+            connection.execute("DROP TABLE trusted_signers_v2_old")
+        columns = {
+            str(info["name"])
+            for info in connection.execute("PRAGMA table_info(distribution_history)")
+        }
+        if "sender_key_id" not in columns:
+            connection.execute(
+                "ALTER TABLE distribution_history "
+                "ADD COLUMN sender_key_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "file_sha256" not in columns:
+            connection.execute(
+                "ALTER TABLE distribution_history "
+                "ADD COLUMN file_sha256 TEXT NOT NULL DEFAULT ''"
+            )
 
     # ------------------------------------------------------------------ 系统
 
@@ -550,9 +658,15 @@ class AbeStore:
         state: str,
         registration_id: int | None = None,
         error_category: str = "",
+        sender_key_id: str = "",
+        file_sha256: str = "",
         occurred_at: str | None = None,
     ) -> DistributionHistoryRecord:
-        """追加本地最小分发历史；不保存路径、属性值或正文。"""
+        """追加本地最小分发历史；不保存路径、属性值或正文。
+
+        0.4.0 起发送记录额外保存原文件摘要和发送者公钥指纹，用于在导入
+        数字签收回执时与本机发布记录做交叉核对；旧记录字段为空。
+        """
         if direction not in HISTORY_DIRECTIONS:
             raise ABEStoreError("分发历史方向不合法。")
         _validate_hex(package_id, 32, "分发历史包 ID")
@@ -566,6 +680,10 @@ class AbeStore:
             raise ABEStoreError("分发历史引用登记编号不合法。")
         if not isinstance(error_category, str):
             raise ABEStoreError("分发历史错误类别不合法。")
+        if sender_key_id:
+            _validate_hex(sender_key_id, 64, "分发历史发送者公钥指纹")
+        if file_sha256:
+            _validate_hex(file_sha256, 64, "分发历史原文件摘要")
         timestamp = occurred_at or format_timestamp()
         try:
             with self._connect() as connection:
@@ -573,8 +691,9 @@ class AbeStore:
                     """
                     INSERT INTO distribution_history
                         (occurred_at, direction, package_id, state,
-                         registration_id, error_category)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                         registration_id, error_category, sender_key_id,
+                         file_sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         timestamp,
@@ -583,6 +702,8 @@ class AbeStore:
                         state,
                         registration_id,
                         error_category,
+                        sender_key_id,
+                        file_sha256,
                     ),
                 )
                 row = connection.execute(
@@ -621,6 +742,137 @@ class AbeStore:
         except sqlite3.Error as exc:
             raise ABEStoreError("无法读取分发历史。") from exc
         return tuple(_history_from_row(row) for row in rows)
+
+    def find_latest_outbound_history(
+        self, package_id: str
+    ) -> DistributionHistoryRecord | None:
+        """返回某密文包最近一次本地发件记录，供回执交叉核对。"""
+        _validate_hex(package_id, 32, "分发历史包 ID")
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM distribution_history "
+                    "WHERE direction = 'send' AND package_id = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (package_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取分发历史。") from exc
+        return _history_from_row(row) if row is not None else None
+
+    # ----------------------------------------------------------- 数字签收回执
+
+    def add_package_receipt(
+        self,
+        *,
+        receipt_id: str,
+        package_id: str,
+        file_sha256: str,
+        sender_key_id: str,
+        recipient_key_id: str,
+        result: str,
+        declared_at: str,
+        receipt_sha256: str,
+        signature_algorithm: str,
+        signature: str,
+        receipt_json: str,
+        imported_at: str | None = None,
+    ) -> PackageReceiptRecord:
+        """保存已通过签名、信任和本地包关联验证的回执。"""
+        _validate_hex(receipt_id, 32, "回执编号")
+        _validate_hex(package_id, 32, "回执包 ID")
+        _validate_hex(file_sha256, 64, "回执文件摘要")
+        _validate_hex(sender_key_id, 64, "回执发送者公钥指纹")
+        _validate_hex(recipient_key_id, 64, "回执接收者公钥指纹")
+        if result != "received":
+            raise ABEStoreError("回执签收结果不合法。")
+        if not isinstance(declared_at, str) or not declared_at.strip():
+            raise ABEStoreError("回执声明时间不合法。")
+        _validate_hex(receipt_sha256, 64, "回执内容摘要")
+        if signature_algorithm != "RSA-PSS-SHA256":
+            raise ABEStoreError("回执签名算法不合法。")
+        if not isinstance(signature, str) or not signature:
+            raise ABEStoreError("回执签名不能为空。")
+        if not isinstance(receipt_json, str) or not receipt_json:
+            raise ABEStoreError("回执原文不能为空。")
+        timestamp = imported_at or format_timestamp()
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO package_receipts
+                        (receipt_id, package_id, file_sha256, sender_key_id,
+                         recipient_key_id, result, declared_at, imported_at,
+                         receipt_sha256, signature_algorithm, signature,
+                         receipt_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        receipt_id,
+                        package_id,
+                        file_sha256,
+                        sender_key_id,
+                        recipient_key_id,
+                        result,
+                        declared_at,
+                        timestamp,
+                        receipt_sha256,
+                        signature_algorithm,
+                        signature,
+                        receipt_json,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM package_receipts WHERE receipt_id = ?",
+                    (receipt_id,),
+                ).fetchone()
+        except sqlite3.IntegrityError as exc:
+            raise ABEStoreError("该回执编号已存在。") from exc
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法保存数字签收回执。") from exc
+        if row is None:  # pragma: no cover - 防御
+            raise ABEStoreError("回执写入后无法读取。")
+        return _receipt_from_row(row)
+
+    def get_package_receipt(self, receipt_id: str) -> PackageReceiptRecord | None:
+        _validate_hex(receipt_id, 32, "回执编号")
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT * FROM package_receipts WHERE receipt_id = ?",
+                    (receipt_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取数字签收回执。") from exc
+        return _receipt_from_row(row) if row is not None else None
+
+    def list_package_receipts(
+        self,
+        *,
+        package_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[PackageReceiptRecord, ...]:
+        if package_id is not None:
+            _validate_hex(package_id, 32, "回执包 ID")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ABEStoreError("回执查询数量必须为正整数。")
+        try:
+            with self._connect() as connection:
+                if package_id is None:
+                    rows = connection.execute(
+                        "SELECT * FROM package_receipts "
+                        "ORDER BY imported_at DESC, receipt_id LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        "SELECT * FROM package_receipts WHERE package_id = ? "
+                        "ORDER BY imported_at DESC, receipt_id LIMIT ?",
+                        (package_id, limit),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取数字签收回执。") from exc
+        return tuple(_receipt_from_row(row) for row in rows)
 
     # --------------------------------------------------------------- 设置
 
@@ -701,6 +953,25 @@ def _history_from_row(row: sqlite3.Row) -> DistributionHistoryRecord:
         state=row["state"],
         registration_id=row["registration_id"],
         error_category=row["error_category"],
+        sender_key_id=row["sender_key_id"],
+        file_sha256=row["file_sha256"],
+    )
+
+
+def _receipt_from_row(row: sqlite3.Row) -> PackageReceiptRecord:
+    return PackageReceiptRecord(
+        receipt_id=row["receipt_id"],
+        package_id=row["package_id"],
+        file_sha256=row["file_sha256"],
+        sender_key_id=row["sender_key_id"],
+        recipient_key_id=row["recipient_key_id"],
+        result=row["result"],
+        declared_at=row["declared_at"],
+        imported_at=row["imported_at"],
+        receipt_sha256=row["receipt_sha256"],
+        signature_algorithm=row["signature_algorithm"],
+        signature=row["signature"],
+        receipt_json=row["receipt_json"],
     )
 
 
@@ -724,5 +995,6 @@ __all__ = [
     "AuditEvent",
     "TrustedSignerRecord",
     "DistributionHistoryRecord",
+    "PackageReceiptRecord",
     "AbeStore",
 ]

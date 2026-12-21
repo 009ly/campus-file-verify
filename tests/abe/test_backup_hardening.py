@@ -13,8 +13,13 @@ from campus_file_verify.abe import authority as authority_module
 from campus_file_verify.abe.authority import AbeAuthority
 from campus_file_verify.abe.errors import ABEAuthorityError, ABEFileError
 from campus_file_verify.abe.service import AbeService
-from campus_file_verify.abe.store import AbeStore
+from campus_file_verify.abe.store import ABE_DB_VERSION, AbeStore
 from campus_file_verify.config import AppPaths
+from campus_file_verify.crypto import (
+    generate_key_pair,
+    public_key_fingerprint,
+    public_key_to_pem,
+)
 
 
 def _authority(paths: AppPaths):
@@ -201,14 +206,107 @@ def test_store_initializes_v1_database_to_current_schema(tmp_path: Path) -> None
     store.initialize()
     connection = sqlite3.connect(paths.abe_db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == ABE_DB_VERSION
         tables = {
             row[0]
             for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type IN ('table','index')"
             )
         }
-        assert {"trusted_signers", "distribution_history"} <= tables
+        assert {
+            "trusted_signers",
+            "distribution_history",
+            "package_receipts",
+        } <= tables
     finally:
         connection.close()
     assert store.get_setting("existing") == "kept"
+
+
+def test_store_migrates_v2_trust_roles_and_history_metadata(
+    tmp_path: Path,
+) -> None:
+    paths = AppPaths(tmp_path / "data")
+    paths.abe_data_dir.mkdir(parents=True, exist_ok=True)
+    legacy_private = generate_key_pair()
+    legacy_public = legacy_private.public_key()
+    legacy_key_id = public_key_fingerprint(legacy_public)
+    legacy_pem = public_key_to_pem(legacy_public).decode("ascii")
+    connection = sqlite3.connect(paths.abe_db_path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE trusted_signers (
+                key_id          TEXT NOT NULL,
+                role            TEXT NOT NULL CHECK (role IN ('aa', 'sender')),
+                label           TEXT NOT NULL DEFAULT '',
+                public_key_pem  TEXT NOT NULL,
+                added_at        TEXT NOT NULL,
+                status          TEXT NOT NULL CHECK (status IN ('trusted', 'revoked')),
+                PRIMARY KEY (key_id, role)
+            );
+            CREATE TABLE distribution_history (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at     TEXT NOT NULL,
+                direction       TEXT NOT NULL CHECK (direction IN ('send', 'receive')),
+                package_id      TEXT NOT NULL,
+                state           TEXT NOT NULL,
+                registration_id INTEGER,
+                error_category  TEXT NOT NULL DEFAULT ''
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+        connection.execute(
+            "INSERT INTO trusted_signers "
+            "(key_id, role, label, public_key_pem, added_at, status) "
+            "VALUES (?, 'sender', '旧信任', ?, '2026-12-20 10:00:00', 'trusted')",
+            (legacy_key_id, legacy_pem),
+        )
+        connection.execute(
+            "INSERT INTO distribution_history "
+            "(occurred_at, direction, package_id, state, registration_id, "
+            "error_category) VALUES (?, 'send', ?, 'published', 1, '')",
+            ("2026-12-20 10:01:00", "a" * 32),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    store = AbeStore(paths.abe_db_path)
+    store.initialize()
+    connection = sqlite3.connect(paths.abe_db_path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == ABE_DB_VERSION
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(distribution_history)")
+        }
+        assert {"sender_key_id", "file_sha256"} <= columns
+        temp_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name LIKE 'trusted_signers_v2_old'"
+            )
+        }
+        assert temp_tables == set()
+    finally:
+        connection.close()
+
+    old = store.get_trusted_signer(legacy_key_id, role="sender")
+    assert old is not None and old.label == "旧信任"
+    history = store.find_latest_outbound_history("a" * 32)
+    assert history is not None
+    assert history.sender_key_id == ""
+    assert history.file_sha256 == ""
+
+    recipient_private = generate_key_pair()
+    recipient_public = recipient_private.public_key()
+    recipient = store.add_trusted_signer(
+        key_id=public_key_fingerprint(recipient_public),
+        role="recipient",
+        label="接收者",
+        public_key_pem=public_key_to_pem(recipient_public).decode("ascii"),
+    )
+    assert recipient.role == "recipient"

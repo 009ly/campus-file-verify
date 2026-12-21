@@ -17,6 +17,7 @@ from ..abe.authority import AbePublicContext
 from ..abe.errors import ABEServiceError, UntrustedSignerError
 from ..abe.schema import AttributeSchema, SenderCondition
 from ..abe.trust import read_public_key_file
+from .. import receipts as receipts_module
 from ..crypto import sha256_file
 from ..errors import AppError
 from . import theme
@@ -132,6 +133,7 @@ class AbeWindow:
         self.package_status_var = tk.StringVar(value="尚未刷新公开列表。")
         self.received_result_var = tk.StringVar(value="尚未成功解密。")
         self.history_status_var = tk.StringVar(value="尚未读取分发历史。")
+        self.receipt_status_var = tk.StringVar(value="尚未读取签收回执。")
         self.trust_status_var = tk.StringVar(value="尚未读取可信公钥。")
 
         self.settings_params_var = tk.StringVar(value="—")
@@ -684,6 +686,22 @@ class AbeWindow:
             command=self._open_decrypted_location,
         )
         self.open_location_button.grid(row=0, column=2, padx=(8, 0))
+        self.receipt_button = ttk.Button(
+            followup,
+            text="生成签收回执…",
+            command=self._issue_receipt,
+        )
+        self.receipt_button.grid(row=0, column=3, padx=(8, 0))
+        ttk.Label(
+            followup,
+            text=(
+                "签收回执由接收者主动生成并保存，仅表示已成功解密并验证该 v2 包；"
+                "不代表已阅读，也不是可信时间戳，不会自动发送。"
+            ),
+            style="Muted.TLabel",
+            wraplength=760,
+            justify="left",
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
     # ----------------------------------------------------------- 可信公钥
 
@@ -697,8 +715,9 @@ class AbeWindow:
             info,
             text=(
                 "本页只管理公开验签公钥：AA 公钥用于验证已签名公开参数，发送者公钥"
-                "用于验证 v2 密文包。导入前应通过独立可信渠道核对指纹；程序不会"
-                "自动信任密文包中携带的公钥。"
+                "用于验证 v2 密文包，接收者签收公钥用于验证 .cfvreceipt 回执。"
+                "导入前应通过独立可信渠道核对指纹；程序不会自动信任密文包或回执中"
+                "自述的公钥。"
             ),
             style="DialogMeta.TLabel",
             wraplength=920,
@@ -792,11 +811,22 @@ class AbeWindow:
             command=lambda: self._import_trusted_key("sender"),
         )
         self.import_sender_public_button.grid(row=0, column=1, padx=(8, 0))
+        self.import_recipient_public_button = ttk.Button(
+            import_row,
+            text="导入接收者签收公钥…",
+            command=lambda: self._import_trusted_key("recipient"),
+        )
+        self.import_recipient_public_button.grid(row=0, column=2, padx=(8, 0))
         ttk.Label(
             import_row,
-            text="发送者公钥可从其另行交付的公钥文件导入；不要使用随包携带的公钥直接信任。",
+            text=(
+                "接收者签收公钥须从接收者另行交付的公钥文件导入；"
+                "不要仅凭回执或邮件中的自述信息直接信任。"
+            ),
             style="Muted.TLabel",
-        ).grid(row=0, column=2, sticky="w", padx=(10, 0))
+            wraplength=430,
+            justify="left",
+        ).grid(row=0, column=3, sticky="w", padx=(10, 0))
 
         signed_card = ttk.LabelFrame(tab, text=" AA 公开参数签名与导入 ", padding=(12, 10))
         signed_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
@@ -855,12 +885,18 @@ class AbeWindow:
             textvariable=self.history_status_var,
             style="Muted.Card.TLabel",
         ).grid(row=0, column=0, sticky="w")
+        self.import_receipt_button = ttk.Button(
+            top_row,
+            text="导入签收回执…",
+            command=self._import_receipt,
+        )
+        self.import_receipt_button.grid(row=0, column=1, sticky="e", padx=(8, 0))
         self.refresh_history_button = ttk.Button(
             top_row,
             text="刷新",
             command=self._refresh_history_view,
         )
-        self.refresh_history_button.grid(row=0, column=1, sticky="e")
+        self.refresh_history_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
         tree_frame = ttk.Frame(card, style="Card.TFrame")
         tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
         tree_frame.grid_columnconfigure(0, weight=1)
@@ -907,6 +943,63 @@ class AbeWindow:
         )
         history_scroll.grid(row=0, column=1, sticky="ns")
         self.history_tree.configure(yscrollcommand=history_scroll.set)
+
+        receipts_card = ttk.LabelFrame(tab, text=" 已验证的签收回执 ", padding=(12, 8))
+        receipts_card.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
+        receipts_card.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            receipts_card,
+            textvariable=self.receipt_status_var,
+            style="Muted.Card.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        receipts_tree_frame = ttk.Frame(receipts_card, style="Card.TFrame")
+        receipts_tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        receipts_tree_frame.grid_columnconfigure(0, weight=1)
+        receipt_columns = (
+            "receipt_id",
+            "package_id",
+            "recipient_key_id",
+            "declared_at",
+            "imported_at",
+        )
+        self.receipt_tree = ttk.Treeview(
+            receipts_tree_frame,
+            columns=receipt_columns,
+            show="headings",
+            height=8,
+            selectmode="browse",
+        )
+        receipt_headings = {
+            "receipt_id": "回执编号",
+            "package_id": "密文包 ID",
+            "recipient_key_id": "接收者签收公钥指纹",
+            "declared_at": "声明签收时间",
+            "imported_at": "本地导入时间",
+        }
+        receipt_widths = {
+            "receipt_id": 260,
+            "package_id": 280,
+            "recipient_key_id": 460,
+            "declared_at": 180,
+            "imported_at": 160,
+        }
+        for column in receipt_columns:
+            self.receipt_tree.heading(column, text=receipt_headings[column])
+            self.receipt_tree.column(
+                column,
+                width=receipt_widths[column],
+                minwidth=90,
+                anchor="w",
+                stretch=column in {"package_id", "recipient_key_id"},
+            )
+        self.receipt_tree.grid(row=0, column=0, sticky="nsew")
+        receipt_scroll = ttk.Scrollbar(
+            receipts_tree_frame,
+            orient="vertical",
+            command=self.receipt_tree.yview,
+        )
+        receipt_scroll.grid(row=0, column=1, sticky="ns")
+        self.receipt_tree.configure(yscrollcommand=receipt_scroll.set)
 
     # --------------------------------------------------------- 设置与帮助
 
@@ -1342,12 +1435,24 @@ class AbeWindow:
         if self._last_decrypted_result is None:
             self.open_location_button.state(["disabled"])
             self.register_receipt_button.state(["disabled"])
-        elif (
-            self._last_decrypted_registered
-            or self.register_receipt is None
-            or self._busy
-        ):
-            self.register_receipt_button.state(["disabled"])
+            self.receipt_button.state(["disabled"])
+        else:
+            if (
+                self._last_decrypted_registered
+                or self.register_receipt is None
+                or self._busy
+            ):
+                self.register_receipt_button.state(["disabled"])
+            receipt_result = self._last_decrypted_result
+            if (
+                getattr(receipt_result, "envelope_version", 0) != 2
+                or getattr(receipt_result, "signature_status", "unsigned")
+                not in {"trusted", "untrusted"}
+                or not getattr(receipt_result, "signer_key_id", "")
+                or getattr(self.service, "signer_provider", None) is None
+                or self._busy
+            ):
+                self.receipt_button.state(["disabled"])
         if self._busy:
             for button in self._all_buttons:
                 button.state(["disabled"])
@@ -2226,6 +2331,84 @@ class AbeWindow:
         self._update_control_states()
         self._refresh_history_view()
 
+    def _issue_receipt(self) -> None:
+        result = self._last_decrypted_result
+        if result is None:
+            messagebox.showinfo(
+                "尚无解密结果",
+                "请先成功解密并验证一个 v2 发送者签名包，再生成签收回执。",
+                parent=self.top,
+            )
+            return
+        if (
+            getattr(result, "envelope_version", 0) != 2
+            or getattr(result, "signature_status", "unsigned")
+            not in {"trusted", "untrusted"}
+            or not getattr(result, "signer_key_id", "")
+        ):
+            messagebox.showinfo(
+                "不能生成签收回执",
+                "只有带 v2 发送者签名的密文包才能生成签收回执；"
+                "旧版 v1 未签名包没有发送者公钥指纹。",
+                parent=self.top,
+            )
+            return
+        suggested = f"{result.package_id}{receipts_module.RECEIPT_EXTENSION}"
+        chosen = filedialog.asksaveasfilename(
+            parent=self.top,
+            title="保存数字签收回执",
+            initialfile=suggested,
+            defaultextension=receipts_module.RECEIPT_EXTENSION,
+            filetypes=[
+                ("数字签收回执", "*.cfvreceipt"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "确认替换回执文件",
+            "目标文件已存在。是否替换该回执文件？",
+            parent=self.top,
+        ):
+            return
+        result_snapshot = result
+
+        def task(_progress: ProgressCallback):
+            return self.service.issue_receipt_file(
+                result_snapshot,
+                target,
+                overwrite=overwrite,
+            )
+
+        def done(issued) -> None:
+            self._warn_audit(issued)
+            self.status_var.set(
+                "签收回执已生成；请由接收者主动交付给发送者。"
+            )
+            self.received_result_var.set(
+                self.received_result_var.get()
+                + f" 已生成签收回执 {issued.receipt.receipt_id[:16]}…。"
+            )
+            messagebox.showinfo(
+                "签收回执已生成",
+                "签收回执已保存。\n\n"
+                f"回执编号：{issued.receipt.receipt_id}\n"
+                f"密文包 ID：{issued.receipt.package_id}\n"
+                f"接收者签收公钥指纹：{issued.receipt.recipient_key_id}\n"
+                f"声明签收时间：{issued.receipt.declared_at}\n"
+                f"保存位置：{issued.path}\n\n"
+                "该回执不会自动发送；请通过你选择的渠道主动交付给发送者。"
+                "发送者需要在导入前独立信任你这把签收公钥。\n\n"
+                "回执仅表示你已成功解密并验证该包，不代表已阅读，"
+                "也不是可信时间戳。",
+                parent=self.top,
+            )
+
+        self._run_operation("正在生成签收回执…", task, done)
+
     def _register_decrypted_file(self) -> None:
         result = self._last_decrypted_result
         if result is None:
@@ -2362,7 +2545,11 @@ class AbeWindow:
         for index, record in enumerate(records):
             iid = str(index)
             self._trust_records_by_iid[iid] = record
-            role_text = "AA" if record.role == "aa" else "发送者"
+            role_text = {
+                "aa": "AA",
+                "sender": "发送者",
+                "recipient": "接收者",
+            }.get(record.role, record.role)
             status_text = "可信" if record.status == "trusted" else "已撤销"
             self.trust_tree.insert(
                 "",
@@ -2382,9 +2569,13 @@ class AbeWindow:
         self._update_control_states()
 
     def _import_trusted_key(self, role: str) -> None:
-        if role not in {"aa", "sender"}:
+        if role not in {"aa", "sender", "recipient"}:
             return
-        role_text = "AA 公开参数验签公钥" if role == "aa" else "发送者签名公钥"
+        role_text = {
+            "aa": "AA 公开参数验签公钥",
+            "sender": "发送者签名公钥",
+            "recipient": "接收者签收公钥",
+        }[role]
         chosen = filedialog.askopenfilename(
             parent=self.top,
             title=f"选择{role_text} PEM 文件",
@@ -2402,14 +2593,16 @@ class AbeWindow:
             "确认信任公钥",
             f"将登记以下公钥为{role_text}。\n\n"
             f"公钥指纹：\n{key_id}\n\n"
-            "请先通过独立可信渠道核对上述指纹；不要仅凭密文包或邮件中的"
+            "请先通过独立可信渠道核对上述指纹；不要仅凭密文包、回执或邮件中的"
             "自述信息决定信任。\n\n确认导入并信任？",
             parent=self.top,
         ):
             return
-        label = (
-            "AA 验签公钥：" if role == "aa" else "发送者："
-        ) + key_path.stem
+        label = {
+            "aa": "AA 验签公钥：",
+            "sender": "发送者：",
+            "recipient": "接收者：",
+        }[role] + key_path.stem
 
         def task(_progress: ProgressCallback):
             return self.service.import_trusted_public_key(
@@ -2447,10 +2640,16 @@ class AbeWindow:
         record = self._trust_records_by_iid.get(selection[0])
         if record is None:
             return
-        role_text = "AA 验签公钥" if record.role == "aa" else "发送者公钥"
+        role_text = {
+            "aa": "AA 验签公钥",
+            "sender": "发送者公钥",
+            "recipient": "接收者签收公钥",
+        }.get(record.role, "签名公钥")
         if not messagebox.askyesno(
             "确认撤销信任",
-            f"撤销后，该{role_text}将不再用于后续公开参数或 v2 密文包验证。\n\n"
+            f"撤销后，该{role_text}将不再用于后续"
+            + ("公开参数" if record.role == "aa" else "v2 密文包或签收回执")
+            + "验证。\n\n"
             f"公钥指纹：{record.key_id}\n\n是否继续？",
             parent=self.top,
         ):
@@ -2508,6 +2707,81 @@ class AbeWindow:
                     ),
                 ),
             )
+        try:
+            receipt_records = self.service.list_receipts()
+        except AppError as exc:
+            receipt_records = ()
+            self.receipt_status_var.set(f"读取签收回执失败：{exc}")
+        else:
+            self.receipt_status_var.set(
+                f"本机已导入 {len(receipt_records)} 份已验证签收回执；"
+                "签收只表示接收者已生成回执，不代表已阅读或可信时间戳。"
+            )
+        self.receipt_tree.delete(*self.receipt_tree.get_children())
+        for record in receipt_records:
+            self.receipt_tree.insert(
+                "",
+                "end",
+                values=(
+                    record.receipt_id,
+                    record.package_id,
+                    record.recipient_key_id,
+                    record.declared_at,
+                    record.imported_at,
+                ),
+            )
+
+    def _import_receipt(self) -> None:
+        chosen = filedialog.askopenfilename(
+            parent=self.top,
+            title="导入接收者数字签收回执",
+            filetypes=[
+                ("数字签收回执", "*.cfvreceipt"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        receipt_path = Path(chosen)
+
+        def task(_progress: ProgressCallback):
+            return self.service.import_receipt(receipt_path)
+
+        def done(result) -> None:
+            self._refresh_history_view()
+            self._warn_audit(result)
+            if result.duplicate:
+                self.status_var.set("该签收回执此前已经导入。")
+                messagebox.showinfo(
+                    "签收回执已导入",
+                    "该回执此前已导入并验证，本次没有重复写入记录。\n\n"
+                    f"回执编号：{result.receipt.receipt_id}",
+                    parent=self.top,
+                )
+                return
+            self.status_var.set(
+                f"签收回执验证并导入成功：{result.receipt.receipt_id[:16]}…"
+            )
+            metadata_text = (
+                "已与本机发件记录交叉核对文件摘要和发送者公钥指纹。"
+                if result.package_metadata_checked
+                else "该包的本机发件记录缺少 0.4.0 摘要/发送者元数据，"
+                "本次仅验证回执签名与接收者信任，未完成文件摘要交叉核对。"
+            )
+            messagebox.showinfo(
+                "签收回执已验证并导入",
+                "接收者签收回执已通过验证并写入本地签收状态。\n\n"
+                f"回执编号：{result.receipt.receipt_id}\n"
+                f"密文包 ID：{result.receipt.package_id}\n"
+                f"发送者公钥指纹：{result.receipt.sender_key_id}\n"
+                f"接收者签收公钥指纹：{result.receipt.recipient_key_id}\n"
+                f"声明签收时间：{result.receipt.declared_at}\n\n"
+                f"{metadata_text}\n\n"
+                "签收仅表示接收者已生成该回执，不代表已阅读，也不是可信时间戳。",
+                parent=self.top,
+            )
+
+        self._run_operation("正在验证并导入签收回执…", task, done)
 
     def _export_aa_public_key(self) -> None:
         if not self._system_exists:

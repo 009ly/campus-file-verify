@@ -40,3 +40,69 @@ class SignatureDataError(AppError):
 
 class RegistrationNotFoundError(AppError):
     """登记编号不存在。"""
+
+
+class ReceiptError(AppError):
+    """签收回执格式、签名、信任或本地包关联错误。"""
+
+    category = "receipt_invalid"
+
+
+class ReceiptValidationError(ReceiptError):
+    """回执文件格式或字段不合法。"""
+
+
+class ReceiptSignatureError(ReceiptError):
+    """回执数字签名无效。"""
+
+
+class ReceiptTrustError(ReceiptError):
+    """接收者签收公钥未知、已撤销或与回执不匹配。"""
+
+    def __init__(self, message: str, *, category: str = "receipt_untrusted") -> None:
+        super().__init__(message)
+        self.category = category
+
+
+class ReceiptPackageError(ReceiptError):
+    """本机没有对应发件记录或发件元数据不匹配。"""
+
+    category = "receipt_package_mismatch"
+
+
+class ReceiptConflictError(ReceiptError):
+    """同一回执编号出现不同内容。"""
+
+    category = "receipt_conflict"
+
+
+class VerificationCredentialError(AppError):
+    """独立离线文件验证凭证错误。"""
+
+    category = "credential_invalid"
+
+
+class CredentialValidationError(VerificationCredentialError):
+    """凭证格式或字段不合法。"""
+
+
+class CredentialSignatureError(VerificationCredentialError):
+    """凭证数字签名无效。"""
+
+
+class CredentialTrustError(VerificationCredentialError):
+    """凭证签名公钥未获得独立可信确认。"""
+
+    category = "credential_untrusted"
+
+
+class DocumentVersionError(AppError):
+    """文件版本、快照或历史恢复错误。"""
+
+
+class SnapshotError(AppError):
+    """历史文件快照不可用或保护失败。"""
+
+
+class SnapshotIntegrityError(SnapshotError):
+    """历史文件快照损坏、被篡改或摘要不一致。"""

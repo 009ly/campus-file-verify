@@ -23,7 +23,7 @@ from campus_file_verify.abe.errors import (
     ABEValidationError,
 )
 from campus_file_verify.abe.schema import ANY_VALUE, Attribute, AttributeSchema
-from campus_file_verify.abe.store import AbeStore
+from campus_file_verify.abe.store import ABE_DB_VERSION, AbeStore
 from campus_file_verify.config import AppPaths
 
 A_ATTRIBUTES = {
@@ -376,7 +376,7 @@ def test_store_audit_contract_and_user_version(tmp_path) -> None:
     store.initialize()
     connection = sqlite3.connect(paths.abe_db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == ABE_DB_VERSION
     finally:
         connection.close()
 

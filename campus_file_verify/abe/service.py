@@ -11,7 +11,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .. import receipts as receipts_module
 from ..crypto import sha256_bytes
+from ..errors import (
+    ReceiptConflictError,
+    ReceiptError,
+    ReceiptPackageError,
+    ReceiptSignatureError,
+    ReceiptTrustError,
+    ReceiptValidationError,
+)
 from ..fileops import atomic_copy_file, atomic_output
 from ..path_safety import PathPolicyError, is_within
 from ..signing import Signer
@@ -47,6 +56,7 @@ from .store import (
     RESULT_PARAMETER_ERROR,
     RESULT_SUCCESS,
     AbeStore,
+    PackageReceiptRecord,
     TrustedSignerRecord,
 )
 from .trust import register_trusted_public_key
@@ -100,6 +110,7 @@ class PublishResult:
     params_id: str
     schema_version: int
     original_file_name: str = ""
+    file_sha256: str = ""
     envelope_version: int = 1
     signer_key_id: str = ""
     source_registration_id: int | None = None
@@ -127,6 +138,24 @@ class DecryptResult:
     audit_error: str = ""
     history_saved: bool = True
     history_error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptIssueResult:
+    receipt: receipts_module.Receipt
+    path: Path
+    audit_saved: bool = True
+    audit_error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptImportResult:
+    receipt: receipts_module.Receipt
+    record: PackageReceiptRecord
+    duplicate: bool = False
+    package_metadata_checked: bool = False
+    audit_saved: bool = True
+    audit_error: str = ""
 
 
 def _emit(progress: ProgressCallback | None, stage: str, done: int, total: int) -> None:
@@ -439,6 +468,7 @@ def publish_package(
         params_id=header.params_id,
         schema_version=header.schema_version,
         original_file_name=file_name,
+        file_sha256=file_digest,
         envelope_version=header.version,
         signer_key_id=(signer.key_id if signer is not None else ""),
     )
@@ -702,7 +732,7 @@ class AbeService:
         role: str,
         label: str = "",
     ) -> TrustedSignerRecord:
-        """导入经用户显式核对的 AA 或发送者签名公钥。"""
+        """导入经用户显式核对的 AA、发送者或接收者签收公钥。"""
         record = register_trusted_public_key(
             self.store,
             role=role,
@@ -748,6 +778,8 @@ class AbeService:
         state: str,
         registration_id: int | None = None,
         error_category: str = "",
+        sender_key_id: str = "",
+        file_sha256: str = "",
     ) -> tuple[bool, str]:
         try:
             self.store.add_distribution_history(
@@ -756,6 +788,8 @@ class AbeService:
                 state=state,
                 registration_id=registration_id,
                 error_category=error_category,
+                sender_key_id=sender_key_id,
+                file_sha256=file_sha256,
             )
             return True, ""
         except ABEStoreError as exc:
@@ -783,6 +817,195 @@ class AbeService:
             package_id=package_id,
             state="registered",
             registration_id=registration_id,
+        )
+
+    def _receipt_signer(self) -> Signer:
+        if self.signer_provider is None:
+            raise ReceiptSignatureError(
+                "当前数据目录未接入本地签名身份，无法生成签收回执。"
+            )
+        try:
+            return self.signer_provider()
+        except Exception as exc:
+            raise ReceiptSignatureError(
+                f"当前数据目录的签名密钥不可用，无法生成签收回执：{exc}"
+            ) from exc
+
+    def issue_receipt_file(
+        self,
+        decrypted_result: DecryptResult,
+        output_path: str | Path,
+        *,
+        overwrite: bool = False,
+        declared_at: str | None = None,
+    ) -> ReceiptIssueResult:
+        """由接收者主动生成签收回执文件。
+
+        仅接受已经成功解密并带有 v2 发送者签名的结果；回执不会自动发送，
+        也不自动公开接收者身份，只包含接收者签收公钥指纹。
+        """
+        package_id = (
+            decrypted_result.package_id
+            if isinstance(decrypted_result, DecryptResult)
+            else ""
+        )
+        try:
+            if not isinstance(decrypted_result, DecryptResult):
+                raise ReceiptValidationError("签收回执只能由成功的解密结果生成。")
+            if decrypted_result.envelope_version != 2:
+                raise ReceiptValidationError(
+                    "旧版未签名密文包没有发送者公钥指纹，不能生成 v1 签收回执。"
+                )
+            if (
+                decrypted_result.signature_status not in {"trusted", "untrusted"}
+                or not decrypted_result.signer_key_id
+            ):
+                raise ReceiptValidationError(
+                    "当前解密结果缺少可用的发送者签名身份，不能生成签收回执。"
+                )
+            signer = self._receipt_signer()
+            receipt = receipts_module.build_receipt(
+                package_id=decrypted_result.package_id,
+                file_sha256=decrypted_result.sha256,
+                sender_key_id=decrypted_result.signer_key_id,
+                recipient_signer=signer,
+                declared_at=declared_at,
+            )
+            path = receipts_module.write_receipt_file(
+                output_path,
+                receipt,
+                overwrite=overwrite,
+            )
+        except Exception as exc:
+            self._audit_exception(
+                "receipt_issue",
+                package_id,
+                exc,
+                operation="receipt_issue",
+            )
+            raise
+        audit_saved, audit_error = self._audit_success(
+            "receipt_issue",
+            receipt.package_id,
+        )
+        return ReceiptIssueResult(
+            receipt=receipt,
+            path=path,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+        )
+
+    def import_receipt(self, receipt_path: str | Path) -> ReceiptImportResult:
+        """验证并保存接收者回执；重复导入相同回执不重复写入。"""
+        receipt: receipts_module.Receipt | None = None
+        try:
+            receipt = receipts_module.read_receipt_file(receipt_path)
+            trusted = self.store.get_trusted_signer(
+                receipt.recipient_key_id, role="recipient"
+            )
+            if trusted is None:
+                raise ReceiptTrustError(
+                    "回执的接收者签收公钥未登记为本地可信公钥，"
+                    "拒绝把回执视为已认证签收。"
+                )
+            if trusted.status != "trusted":
+                raise ReceiptTrustError(
+                    "回执的接收者签收公钥已被撤销，拒绝导入。",
+                    category="receipt_revoked",
+                )
+            try:
+                receipts_module.verify_receipt_signature(
+                    receipt, trusted.public_key_pem
+                )
+            except ReceiptSignatureError:
+                raise
+            except Exception as exc:
+                raise ReceiptSignatureError(
+                    "接收者签收回执签名验证失败。"
+                ) from exc
+            history = self.store.find_latest_outbound_history(receipt.package_id)
+            if history is None:
+                raise ReceiptPackageError(
+                    "本机没有该回执所引用密文包的发件记录，不能确认它对应本机发送的包。"
+                )
+            sender_checked = False
+            digest_checked = False
+            if history.sender_key_id:
+                if history.sender_key_id != receipt.sender_key_id:
+                    raise ReceiptPackageError(
+                        "回执中的发送者公钥指纹与本机发件记录不一致。"
+                    )
+                sender_checked = True
+            if history.file_sha256:
+                if history.file_sha256 != receipt.file_sha256:
+                    raise ReceiptPackageError(
+                        "回执中的原文件摘要与本机发件记录不一致。"
+                    )
+                digest_checked = True
+            package_metadata_checked = sender_checked and digest_checked
+            receipt_json = receipts_module.receipt_to_bytes(receipt).decode("utf-8")
+            receipt_sha = receipts_module.receipt_sha256(receipt)
+            existing = self.store.get_package_receipt(receipt.receipt_id)
+            if existing is not None:
+                if existing.receipt_sha256 != receipt_sha:
+                    raise ReceiptConflictError(
+                        "同一回执编号已经存在但内容不同，拒绝覆盖本地签收记录。"
+                    )
+                audit_saved, audit_error = self._audit_success(
+                    "receipt_import",
+                    receipt.package_id,
+                )
+                return ReceiptImportResult(
+                    receipt=receipt,
+                    record=existing,
+                    duplicate=True,
+                    package_metadata_checked=package_metadata_checked,
+                    audit_saved=audit_saved,
+                    audit_error=audit_error,
+                )
+            record = self.store.add_package_receipt(
+                receipt_id=receipt.receipt_id,
+                package_id=receipt.package_id,
+                file_sha256=receipt.file_sha256,
+                sender_key_id=receipt.sender_key_id,
+                recipient_key_id=receipt.recipient_key_id,
+                result=receipt.result,
+                declared_at=receipt.declared_at,
+                receipt_sha256=receipt_sha,
+                signature_algorithm=receipt.signature.algorithm,
+                signature=receipt.signature.value,
+                receipt_json=receipt_json,
+            )
+        except Exception as exc:
+            self._audit_exception(
+                "receipt_import",
+                receipt.package_id if receipt is not None else "",
+                exc,
+                operation="receipt_import",
+            )
+            raise
+        audit_saved, audit_error = self._audit_success(
+            "receipt_import",
+            receipt.package_id,
+        )
+        return ReceiptImportResult(
+            receipt=receipt,
+            record=record,
+            duplicate=False,
+            package_metadata_checked=package_metadata_checked,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+        )
+
+    def list_receipts(
+        self,
+        *,
+        package_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[PackageReceiptRecord, ...]:
+        return self.store.list_package_receipts(
+            package_id=package_id,
+            limit=limit,
         )
 
     def list_distribution_history(
@@ -882,6 +1105,8 @@ class AbeService:
             package_id=result.package_id,
             state="published",
             registration_id=source_registration_id,
+            sender_key_id=result.signer_key_id,
+            file_sha256=result.file_sha256,
         )
         audit_saved, audit_error = self._audit_success("publish", result.package_id)
         return replace(
@@ -1043,6 +1268,18 @@ def _classify_error(exc: Exception, *, operation: str) -> tuple[str, str]:
             else RESULT_FAILURE
         )
         return result_category, category
+    if isinstance(exc, ReceiptTrustError):
+        return RESULT_FAILURE, exc.category
+    if isinstance(exc, ReceiptPackageError):
+        return RESULT_FAILURE, "receipt_package_mismatch"
+    if isinstance(exc, ReceiptConflictError):
+        return RESULT_FAILURE, "receipt_conflict"
+    if isinstance(exc, ReceiptValidationError):
+        return RESULT_PARAMETER_ERROR, "receipt_invalid"
+    if isinstance(exc, ReceiptSignatureError):
+        return RESULT_FAILURE, "receipt_invalid"
+    if isinstance(exc, ReceiptError):
+        return RESULT_FAILURE, "receipt_invalid"
     if isinstance(exc, ABEAuthorityError):
         return RESULT_PARAMETER_ERROR, "invalid_input"
     if isinstance(exc, ABEServiceError):
@@ -1076,6 +1313,8 @@ __all__ = [
     "PackageExportResult",
     "PublishResult",
     "DecryptResult",
+    "ReceiptIssueResult",
+    "ReceiptImportResult",
     "package_info_from_header",
     "scan_distribution",
     "import_package_file",

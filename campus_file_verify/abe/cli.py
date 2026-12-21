@@ -155,6 +155,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="确认允许所有属性维度不限（仅当没有 --condition 时需要）",
     )
+    publish_parser.add_argument(
+        "--signed",
+        action="store_true",
+        help="使用本机顶层签名密钥生成 v2 发送者签名包",
+    )
+    publish_parser.add_argument(
+        "--public-name",
+        default=None,
+        help="v2 包的公开显示名；省略时使用原文件名",
+    )
 
     subparsers.add_parser(
         "list",
@@ -171,6 +181,90 @@ def _build_parser() -> argparse.ArgumentParser:
     decrypt_parser.add_argument("--key-file", type=Path, required=True, help="接收者密钥文件")
     decrypt_parser.add_argument("--password", default=None, help="密钥文件口令")
     decrypt_parser.add_argument("--out", type=Path, required=True, help="输出文件路径")
+    decrypt_parser.add_argument(
+        "--allow-untrusted",
+        action="store_true",
+        help="对签名有效但发送者公钥未曾信任的 v2 包，以“未曾信任”状态继续",
+    )
+    decrypt_parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="仅本次严格模式：拒绝旧版未签名包和未信任签名者",
+    )
+
+    trust_aa_parser = subparsers.add_parser(
+        "trust-aa",
+        parents=[common],
+        help="登记 AA 公开参数验签公钥为本地信任锚",
+    )
+    trust_aa_parser.add_argument(
+        "--public-key", type=Path, required=True, help="AA 验签 RSA 公钥 PEM"
+    )
+    trust_aa_parser.add_argument("--label", default="", help="本地标签")
+
+    trust_sender_parser = subparsers.add_parser(
+        "trust-sender",
+        parents=[common],
+        help="登记发送者签名公钥为本地可信联系人",
+    )
+    trust_sender_parser.add_argument(
+        "--public-key", type=Path, required=True, help="发送者签名 RSA 公钥 PEM"
+    )
+    trust_sender_parser.add_argument("--label", default="", help="本地标签")
+
+    trust_list_parser = subparsers.add_parser(
+        "trust-list",
+        parents=[common],
+        help="列出本地可信签名公钥",
+    )
+    trust_list_parser.add_argument(
+        "--role",
+        choices=("aa", "sender"),
+        default=None,
+        help="只列出指定角色",
+    )
+
+    import_signed_public_parser = subparsers.add_parser(
+        "import-signed-public",
+        parents=[common],
+        help="用已信任 AA 公钥验证并导入签名公开参数清单",
+    )
+    import_signed_public_parser.add_argument(
+        "--manifest", type=Path, required=True, help="AA 签名的 public-parameters.json"
+    )
+    import_signed_public_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="显式替换本机已有公开参数",
+    )
+
+    export_signed_public_parser = subparsers.add_parser(
+        "export-signed-public",
+        parents=[common],
+        help="由 AA 签发并导出已签名公开参数清单",
+    )
+    export_signed_public_parser.add_argument(
+        "--out", type=Path, required=True, help="签名清单输出文件"
+    )
+    export_signed_public_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="显式替换已有输出文件",
+    )
+
+    export_aa_public_parser = subparsers.add_parser(
+        "export-aa-public",
+        parents=[common],
+        help="导出当前 AA 公开参数验签公钥",
+    )
+    export_aa_public_parser.add_argument(
+        "--out", type=Path, required=True, help="AA 验签公钥 PEM 输出文件"
+    )
+    export_aa_public_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="显式替换已有输出文件",
+    )
 
     return parser
 
@@ -189,8 +283,18 @@ def _build_paths(args: argparse.Namespace) -> AppPaths:
     )
 
 
-def _components(args: argparse.Namespace):
+def _components(args: argparse.Namespace, *, with_signer: bool = False):
     paths = _build_paths(args)
+    if with_signer:
+        from ..bootstrap import build_application
+
+        application = build_application(paths)
+        return (
+            application.paths,
+            application.abe.store,
+            application.abe.authority,
+            application.abe.service,
+        )
     store = AbeStore(paths.abe_db_path)
     store.initialize()
     authority = AbeAuthority(paths, store)
@@ -240,6 +344,16 @@ def _parse_assignments(items: list[str], label: str) -> dict[str, str]:
 def _print_audit_warning(audit_saved: bool, audit_error: str) -> None:
     if not audit_saved:
         print(f"警告：审计记录未保存。{audit_error}", file=sys.stderr)
+
+
+def _print_result_warnings(result) -> None:
+    _print_audit_warning(result.audit_saved, result.audit_error)
+    if not bool(getattr(result, "history_saved", True)):
+        print(
+            "警告：本地分发历史未保存。"
+            + str(getattr(result, "history_error", "")),
+            file=sys.stderr,
+        )
 
 
 def _run_init(args: argparse.Namespace) -> int:
@@ -314,7 +428,10 @@ def _run_export_public(args: argparse.Namespace) -> int:
 
 def _run_publish(args: argparse.Namespace) -> int:
     conditions = _parse_assignments(args.condition, "发送条件")
-    _paths, _store, _authority, service = _components(args)
+    _paths, _store, _authority, service = _components(
+        args,
+        with_signer=bool(getattr(args, "signed", False)),
+    )
     context = service.public_context()
     condition = SenderCondition.from_mapping(context.schema, conditions)
     result = service.publish(
@@ -322,16 +439,23 @@ def _run_publish(args: argparse.Namespace) -> int:
         condition,
         distribution_dir=args.distribution_dir,
         confirm_all_unrestricted=args.confirm_all_unrestricted,
+        public_display_name=args.public_name,
     )
     print("密文包发布完成。")
     print(f"包 ID：{result.package_id}")
     print(f"包文件：{result.package_path}")
     print(f"公开文件名：{result.file_name}")
+    if result.original_file_name and result.original_file_name != result.file_name:
+        print(f"加密原文件名：{result.original_file_name}")
     if result.required_attribute_names:
         print("公开受限属性名称：" + "、".join(result.required_attribute_names))
     else:
         print("公开受限属性名称：（无，所有维度不限）")
-    _print_audit_warning(result.audit_saved, result.audit_error)
+    if result.envelope_version == 2:
+        print(f"签名格式：v2 发送者签名包；签名者公钥：{result.signer_key_id}")
+    else:
+        print("签名格式：v1 旧版未签名包（未认证来源）")
+    _print_result_warnings(result)
     return 0
 
 
@@ -339,15 +463,20 @@ def _run_list(args: argparse.Namespace) -> int:
     _paths, _store, _authority, service = _components(args)
     result = service.list_packages(distribution_dir=args.distribution_dir)
     if not result.packages:
-        print("暂无有效密文包。")
+        print("暂无可解析的密文包。")
     else:
-        print("包 ID\t公开文件名\t受限属性名称")
+        print("包 ID\t公开文件名\t签名格式\t受限属性名称")
         for package in result.packages:
             names = "、".join(package.required_attribute_names) or "（无）"
-            print(f"{package.package_id}\t{package.file_name}\t{names}")
+            auth = (
+                "v2 带签名（解密时验签）"
+                if package.envelope_version == 2
+                else "v1 未签名旧版"
+            )
+            print(f"{package.package_id}\t{package.file_name}\t{auth}\t{names}")
     if result.skipped_count:
-        print(f"已跳过 {result.skipped_count} 个无法识别的文件。", file=sys.stderr)
-    _print_audit_warning(result.audit_saved, result.audit_error)
+        print(f"已跳过 {result.skipped_count} 个无法解析的文件。", file=sys.stderr)
+    _print_result_warnings(result)
     return 0
 
 
@@ -359,12 +488,98 @@ def _run_decrypt(args: argparse.Namespace) -> int:
         args.package,
         recipient_key,
         args.out,
+        allow_untrusted_signer=args.allow_untrusted,
+        require_signed=args.require_signed or None,
     )
     print("解密完成。")
     print(f"输出文件：{result.output_path}")
     print(f"已验证原文件名：{result.file_name}")
+    if result.public_file_name and result.public_file_name != result.file_name:
+        print(f"公开显示名：{result.public_file_name}")
     print(f"原文件大小：{result.original_size} 字节")
-    _print_audit_warning(result.audit_saved, result.audit_error)
+    status_text = {
+        "trusted": "已验证身份（发送者公钥受信任）",
+        "untrusted": "签名有效但公钥未曾信任（本次人工确认）",
+        "unsigned": "旧版未签名，未认证发送者",
+    }.get(result.signature_status, result.signature_status)
+    print(f"发送者签名状态：{status_text}")
+    if result.signer_key_id:
+        print(f"签名者公钥：{result.signer_key_id}")
+    _print_result_warnings(result)
+    return 0
+
+
+def _run_trust(args: argparse.Namespace, *, role: str) -> int:
+    _paths, _store, _authority, service = _components(args)
+    record = service.import_trusted_public_key(
+        args.public_key,
+        role=role,
+        label=args.label,
+    )
+    role_text = "AA 验签公钥" if role == "aa" else "发送者签名公钥"
+    print(f"{role_text}已登记为可信。")
+    print(f"公钥指纹：{record.key_id}")
+    print(f"标签：{record.label}")
+    return 0
+
+
+def _run_trust_list(args: argparse.Namespace) -> int:
+    _paths, _store, _authority, service = _components(args)
+    records = service.list_trusted_public_keys(role=args.role)
+    if not records:
+        print("暂无本地可信签名公钥。")
+        return 0
+    print("角色\t标签\t公钥指纹\t状态\t登记时间")
+    for record in records:
+        role_text = "AA" if record.role == "aa" else "发送者"
+        status_text = "可信" if record.status == "trusted" else "已撤销"
+        print(
+            f"{role_text}\t{record.label}\t{record.key_id}\t"
+            f"{status_text}\t{record.added_at}"
+        )
+    return 0
+
+
+def _run_import_signed_public(args: argparse.Namespace) -> int:
+    _paths, _store, authority, _service = _components(args)
+    context = authority.import_signed_public_parameters(
+        args.manifest,
+        overwrite=args.overwrite,
+    )
+    print("已签名公开参数导入完成（发送者模式）。")
+    print(f"参数指纹：{context.params_id}")
+    print(f"属性字典版本：{context.schema.version}")
+    print(f"AA 签名者指纹：{context.signer_key_id}")
+    print(f"系统 ID：{context.system_id}")
+    _print_audit_warning(context.audit_saved, context.audit_error)
+    return 0
+
+
+def _run_export_signed_public(args: argparse.Namespace) -> int:
+    _paths, _store, authority, _service = _components(args)
+    result = authority.export_signed_public_parameters(
+        args.out,
+        overwrite=args.overwrite,
+    )
+    print("已签名公开参数清单导出完成。")
+    print(f"清单文件：{result.manifest_path}")
+    print(f"AA 签名者指纹：{result.signer_key_id}")
+    print(f"系统 ID：{result.system_id}")
+    print("请另行导出并独立交付 AA 验签公钥。")
+    _print_result_warnings(result)
+    return 0
+
+
+def _run_export_aa_public(args: argparse.Namespace) -> int:
+    _paths, _store, authority, _service = _components(args)
+    target = authority.export_aa_signing_public_key(
+        args.out,
+        overwrite=args.overwrite,
+    )
+    context = authority.load_public_context()
+    print("AA 验签公钥导出完成。")
+    print(f"公钥文件：{target}")
+    print(f"AA 验签公钥指纹：{context.signer_key_id}")
     return 0
 
 
@@ -386,6 +601,18 @@ def main(argv: list[str] | None = None) -> int:
             return _run_list(args)
         if args.command == "decrypt":
             return _run_decrypt(args)
+        if args.command == "trust-aa":
+            return _run_trust(args, role="aa")
+        if args.command == "trust-sender":
+            return _run_trust(args, role="sender")
+        if args.command == "trust-list":
+            return _run_trust_list(args)
+        if args.command == "import-signed-public":
+            return _run_import_signed_public(args)
+        if args.command == "export-signed-public":
+            return _run_export_signed_public(args)
+        if args.command == "export-aa-public":
+            return _run_export_aa_public(args)
     except (ABEError, AppError, OSError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

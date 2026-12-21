@@ -52,11 +52,20 @@ def generate_key_pair() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=RSA_KEY_SIZE)
 
 
-def private_key_to_pem(private_key: rsa.RSAPrivateKey) -> bytes:
+def private_key_to_pem(
+    private_key: rsa.RSAPrivateKey,
+    password: bytes | str | None = None,
+) -> bytes:
+    """把 RSA 私钥编码为 PKCS#8 PEM；默认不加密，调用方也可传入保护口令。"""
+    if password is None:
+        algorithm = serialization.NoEncryption()
+    else:
+        raw_password = _password_bytes(password)
+        algorithm = serialization.BestAvailableEncryption(raw_password)
     return private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
+        encryption_algorithm=algorithm,
     )
 
 
@@ -67,8 +76,24 @@ def public_key_to_pem(public_key: rsa.RSAPublicKey) -> bytes:
     )
 
 
-def load_private_key(pem: bytes) -> rsa.RSAPrivateKey:
-    key = serialization.load_pem_private_key(pem, password=None)
+def _password_bytes(password: bytes | str) -> bytes:
+    if isinstance(password, str):
+        encoded = password.encode("utf-8")
+    elif isinstance(password, (bytes, bytearray)):
+        encoded = bytes(password)
+    else:
+        raise TypeError("私钥保护口令必须是 bytes 或 str。")
+    if not encoded:
+        raise ValueError("私钥保护口令不能为空。")
+    return encoded
+
+
+def load_private_key(
+    pem: bytes,
+    password: bytes | str | None = None,
+) -> rsa.RSAPrivateKey:
+    raw_password = None if password is None else _password_bytes(password)
+    key = serialization.load_pem_private_key(pem, password=raw_password)
     if not isinstance(key, rsa.RSAPrivateKey):
         raise ValueError("签名密钥必须是 RSA 私钥。")
     return key

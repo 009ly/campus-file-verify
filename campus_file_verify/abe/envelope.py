@@ -12,14 +12,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import struct
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ..fileops import atomic_output
 from .errors import ABEEnvelopeError, ABEValidationError
 from .hybrid import validate_public_file_name
 from .kpabe import CiphertextBlocks, SUITE_ID
@@ -41,6 +40,8 @@ from .schema import normalize_text
 
 ENVELOPE_FORMAT = "cfv-abe-envelope"
 ENVELOPE_FORMAT_VERSION = 1
+SIGNED_ENVELOPE_VERSION = 2
+SUPPORTED_ENVELOPE_VERSIONS = {1, 2}
 SUITE = SUITE_ID
 MAGIC = b"CFVABE"
 HEADER_LENGTH_BYTES = 4
@@ -130,7 +131,7 @@ class EnvelopeHeader:
         _validate_hex(self.params_id, 64, "参数指纹")
         _validate_positive_int(self.schema_version, "属性字典版本")
         _validate_hex(self.package_id, 32, "包 ID")
-        if self.version != ENVELOPE_FORMAT_VERSION:
+        if self.version not in SUPPORTED_ENVELOPE_VERSIONS:
             raise ABEEnvelopeError("不支持的密文包格式版本。")
         if self.suite != SUITE:
             raise ABEEnvelopeError("不支持的 ABE 套件。")
@@ -463,14 +464,8 @@ def write_envelope(
     parent = target.parent
     if not parent.is_dir():
         raise FileNotFoundError("密文包目标目录不存在。")
-    fd, temp_name = tempfile.mkstemp(
-        dir=parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    temp_path = Path(temp_name)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with atomic_output(target, overwrite=overwrite) as handle:
             handle.write(MAGIC)
             handle.write(struct.pack(">I", len(header_bytes)))
             handle.write(header_bytes)
@@ -481,17 +476,8 @@ def write_envelope(
             file_section_length = handle.tell() - file_section_start
             if file_section_length != header.file_chunks.length:
                 raise ABEEnvelopeError("文件分块分节写入长度与公开头不一致。")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if target.exists() and not overwrite:
-            raise FileExistsError("目标密文包已存在，拒绝覆盖。")
-        os.replace(temp_path, target)
-    except BaseException:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
-        raise
+    except FileExistsError:
+        raise FileExistsError("目标密文包已存在，拒绝覆盖。") from None
     return target
 
 
@@ -513,6 +499,8 @@ def list_envelope_paths(directory: str | Path) -> list[Path]:
 __all__ = [
     "ENVELOPE_FORMAT",
     "ENVELOPE_FORMAT_VERSION",
+    "SIGNED_ENVELOPE_VERSION",
+    "SUPPORTED_ENVELOPE_VERSIONS",
     "SUITE",
     "MAGIC",
     "ENVELOPE_SUFFIX",

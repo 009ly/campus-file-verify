@@ -13,14 +13,13 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..fileops import atomic_write_bytes
 from .errors import ABEValidationError, InvalidAttributeError
 
 # 固定长度前缀：4 字节大端长度 + UTF-8 字节，避免 (name, value) 拼接歧义。
@@ -469,26 +468,21 @@ class AttributeSchema:
             raise ABEValidationError("属性字典不是有效的 UTF-8 JSON。") from exc
         return cls.from_dict(parsed)
 
-    def save(self, path: str | Path) -> None:
-        """原子写出属性字典 JSON；失败不留下半成品。"""
+    def save(
+        self,
+        path: str | Path,
+        *,
+        overwrite: bool = True,
+    ) -> None:
+        """原子写出属性字典 JSON；默认保持旧版覆盖写入语义。"""
         target = Path(path).expanduser().resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.to_json_bytes()
-        fd, temp_name = tempfile.mkstemp(
-            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+        atomic_write_bytes(
+            target,
+            self.to_json_bytes(),
+            overwrite=overwrite,
+            mode=0o644,
         )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, target)
-        except BaseException:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-            raise
 
     @classmethod
     def load(cls, path: str | Path) -> "AttributeSchema":

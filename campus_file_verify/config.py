@@ -82,6 +82,22 @@ class AppPaths:
     def abe_keys_dir(self) -> Path:
         return self.abe_data_dir / "keys"
 
+    @property
+    def abe_aa_signing_private_key_path(self) -> Path:
+        return self.abe_data_dir / "aa-signing.pem"
+
+    @property
+    def abe_aa_signing_public_key_path(self) -> Path:
+        return self.abe_data_dir / "aa-signing.pub.pem"
+
+    @property
+    def abe_aa_signing_vault_path(self) -> Path:
+        return self.abe_data_dir / "aa-signing.vault.json"
+
+    @property
+    def abe_public_parameters_manifest_path(self) -> Path:
+        return self.abe_data_dir / "public-parameters.json"
+
     def ensure(self) -> None:
         """创建应用数据目录、签名密钥目录和 ABE 数据目录。"""
         self.data_dir.mkdir(parents=True, exist_ok=True)

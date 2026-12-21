@@ -12,10 +12,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..crypto import load_public_key, public_key_fingerprint
 from .errors import ABEStoreError
 from ..timeutil import format_timestamp
 
-ABE_DB_VERSION = 1
+ABE_DB_VERSION = 2
+
+TRUST_ROLES = {"aa", "sender"}
+HISTORY_DIRECTIONS = {"send", "receive"}
+HISTORY_STATES = {"published", "decrypted", "registered", "failed"}
 
 EVENT_TYPES = {
     "system_init",
@@ -28,6 +33,11 @@ EVENT_TYPES = {
     "restore",
     "public_key_export",
     "settings",
+    "package_import",
+    "package_export",
+    "public_params_import",
+    "public_params_export",
+    "trust_import",
 }
 
 RESULT_SUCCESS = "success"
@@ -43,6 +53,10 @@ ERROR_CATEGORIES = {
     "parameter_mismatch",
     "policy_or_ciphertext",
     "integrity",
+    "signature_invalid",
+    "signer_untrusted",
+    "signer_revoked",
+    "unsigned_package",
     "io_error",
     "output_error",
     "wrong_password",
@@ -93,6 +107,29 @@ CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS trusted_signers (
+    key_id          TEXT NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('aa', 'sender')),
+    label           TEXT NOT NULL DEFAULT '',
+    public_key_pem  TEXT NOT NULL,
+    added_at        TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('trusted', 'revoked')),
+    PRIMARY KEY (key_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS distribution_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at     TEXT NOT NULL,
+    direction       TEXT NOT NULL CHECK (direction IN ('send', 'receive')),
+    package_id      TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    registration_id INTEGER,
+    error_category  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_distribution_history_time
+    ON distribution_history(occurred_at DESC, id DESC);
 """
 
 
@@ -124,6 +161,27 @@ class AuditEvent:
     event_type: str
     package_id: str
     result_category: str
+    error_category: str
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedSignerRecord:
+    key_id: str
+    role: str
+    label: str
+    public_key_pem: str
+    added_at: str
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class DistributionHistoryRecord:
+    id: int
+    occurred_at: str
+    direction: str
+    package_id: str
+    state: str
+    registration_id: int | None
     error_category: str
 
 
@@ -361,6 +419,209 @@ class AbeStore:
             for row in rows
         )
 
+    # ----------------------------------------------------------- 可信签名公钥
+
+    def add_trusted_signer(
+        self,
+        *,
+        key_id: str,
+        role: str,
+        label: str,
+        public_key_pem: str,
+        added_at: str | None = None,
+    ) -> TrustedSignerRecord:
+        """登记一个经用户显式确认的公钥（AA 信任锚或发送者联系人）。"""
+        _validate_hex(key_id, 64, "签名公钥指纹")
+        if role not in TRUST_ROLES:
+            raise ABEStoreError("可信签名公钥角色不合法。")
+        if not isinstance(label, str):
+            raise ABEStoreError("可信签名公钥标签必须是字符串。")
+        if not isinstance(public_key_pem, str) or not public_key_pem.strip():
+            raise ABEStoreError("可信签名公钥 PEM 不能为空。")
+        try:
+            public_key = load_public_key(public_key_pem.encode("ascii"))
+        except Exception as exc:
+            raise ABEStoreError("可信签名公钥不是有效的 RSA 公钥。") from exc
+        if (
+            public_key_fingerprint(public_key) != key_id
+            or public_key_fingerprint(public_key) != _public_pem_fingerprint(public_key_pem)
+        ):
+            raise ABEStoreError("可信签名公钥内容与指纹不一致。")
+        timestamp = added_at or format_timestamp()
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            raise ABEStoreError("可信签名公钥登记时间不合法。")
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO trusted_signers
+                        (key_id, role, label, public_key_pem, added_at, status)
+                    VALUES (?, ?, ?, ?, ?, 'trusted')
+                    """,
+                    (key_id, role, label.strip(), public_key_pem, timestamp),
+                )
+                row = connection.execute(
+                    "SELECT * FROM trusted_signers WHERE key_id = ? AND role = ?",
+                    (key_id, role),
+                ).fetchone()
+        except sqlite3.IntegrityError as exc:
+            raise ABEStoreError("该角色下已存在相同指纹的可信签名公钥。") from exc
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法保存可信签名公钥。") from exc
+        if row is None:  # pragma: no cover - 防御
+            raise ABEStoreError("可信签名公钥写入后无法读取。")
+        return _trusted_signer_from_row(row)
+
+    def get_trusted_signer(
+        self,
+        key_id: str,
+        *,
+        role: str | None = None,
+    ) -> TrustedSignerRecord | None:
+        _validate_hex(key_id, 64, "签名公钥指纹")
+        if role is not None and role not in TRUST_ROLES:
+            raise ABEStoreError("可信签名公钥角色不合法。")
+        try:
+            with self._connect() as connection:
+                if role is None:
+                    row = connection.execute(
+                        "SELECT * FROM trusted_signers WHERE key_id = ?",
+                        (key_id,),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT * FROM trusted_signers WHERE key_id = ? AND role = ?",
+                        (key_id, role),
+                    ).fetchone()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取可信签名公钥。") from exc
+        return _trusted_signer_from_row(row) if row is not None else None
+
+    def list_trusted_signers(self, *, role: str | None = None) -> tuple[TrustedSignerRecord, ...]:
+        if role is not None and role not in TRUST_ROLES:
+            raise ABEStoreError("可信签名公钥角色不合法。")
+        try:
+            with self._connect() as connection:
+                if role is None:
+                    rows = connection.execute(
+                        "SELECT * FROM trusted_signers ORDER BY label, key_id"
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        "SELECT * FROM trusted_signers WHERE role = ? ORDER BY label, key_id",
+                        (role,),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取可信签名公钥列表。") from exc
+        return tuple(_trusted_signer_from_row(row) for row in rows)
+
+    def set_trusted_signer_status(
+        self,
+        key_id: str,
+        *,
+        role: str,
+        status: str,
+    ) -> None:
+        _validate_hex(key_id, 64, "签名公钥指纹")
+        if role not in TRUST_ROLES:
+            raise ABEStoreError("可信签名公钥角色不合法。")
+        if status not in {"trusted", "revoked"}:
+            raise ABEStoreError("可信签名公钥状态不合法。")
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    "UPDATE trusted_signers SET status = ? WHERE key_id = ? AND role = ?",
+                    (status, key_id, role),
+                )
+                if cursor.rowcount != 1:
+                    raise ABEStoreError("未找到要更新的可信签名公钥。")
+        except ABEStoreError:
+            raise
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法更新可信签名公钥状态。") from exc
+
+    # ----------------------------------------------------------- 分发历史
+
+    def add_distribution_history(
+        self,
+        *,
+        direction: str,
+        package_id: str,
+        state: str,
+        registration_id: int | None = None,
+        error_category: str = "",
+        occurred_at: str | None = None,
+    ) -> DistributionHistoryRecord:
+        """追加本地最小分发历史；不保存路径、属性值或正文。"""
+        if direction not in HISTORY_DIRECTIONS:
+            raise ABEStoreError("分发历史方向不合法。")
+        _validate_hex(package_id, 32, "分发历史包 ID")
+        if state not in HISTORY_STATES:
+            raise ABEStoreError("分发历史状态不合法。")
+        if registration_id is not None and (
+            not isinstance(registration_id, int)
+            or isinstance(registration_id, bool)
+            or registration_id < 1
+        ):
+            raise ABEStoreError("分发历史引用登记编号不合法。")
+        if not isinstance(error_category, str):
+            raise ABEStoreError("分发历史错误类别不合法。")
+        timestamp = occurred_at or format_timestamp()
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO distribution_history
+                        (occurred_at, direction, package_id, state,
+                         registration_id, error_category)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        timestamp,
+                        direction,
+                        package_id,
+                        state,
+                        registration_id,
+                        error_category,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM distribution_history WHERE id = ?",
+                    (cursor.lastrowid,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法写入分发历史。") from exc
+        if row is None:  # pragma: no cover - 防御
+            raise ABEStoreError("分发历史写入后无法读取。")
+        return _history_from_row(row)
+
+    def list_distribution_history(
+        self,
+        *,
+        direction: str | None = None,
+        limit: int = 200,
+    ) -> tuple[DistributionHistoryRecord, ...]:
+        if direction is not None and direction not in HISTORY_DIRECTIONS:
+            raise ABEStoreError("分发历史方向不合法。")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ABEStoreError("分发历史查询数量必须为正整数。")
+        try:
+            with self._connect() as connection:
+                if direction is None:
+                    rows = connection.execute(
+                        "SELECT * FROM distribution_history ORDER BY id DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        "SELECT * FROM distribution_history WHERE direction = ? "
+                        "ORDER BY id DESC LIMIT ?",
+                        (direction, limit),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            raise ABEStoreError("无法读取分发历史。") from exc
+        return tuple(_history_from_row(row) for row in rows)
+
     # --------------------------------------------------------------- 设置
 
     def get_setting(self, key: str) -> str | None:
@@ -420,6 +681,33 @@ def _issued_key_from_row(row: sqlite3.Row) -> IssuedKeyRecord:
     )
 
 
+def _trusted_signer_from_row(row: sqlite3.Row) -> TrustedSignerRecord:
+    return TrustedSignerRecord(
+        key_id=row["key_id"],
+        role=row["role"],
+        label=row["label"],
+        public_key_pem=row["public_key_pem"],
+        added_at=row["added_at"],
+        status=row["status"],
+    )
+
+
+def _history_from_row(row: sqlite3.Row) -> DistributionHistoryRecord:
+    return DistributionHistoryRecord(
+        id=row["id"],
+        occurred_at=row["occurred_at"],
+        direction=row["direction"],
+        package_id=row["package_id"],
+        state=row["state"],
+        registration_id=row["registration_id"],
+        error_category=row["error_category"],
+    )
+
+
+def _public_pem_fingerprint(public_key_pem: str) -> str:
+    return public_key_fingerprint(load_public_key(public_key_pem.encode("ascii")))
+
+
 __all__ = [
     "ABE_DB_VERSION",
     "EVENT_TYPES",
@@ -428,8 +716,13 @@ __all__ = [
     "RESULT_PARAMETER_ERROR",
     "RESULT_CATEGORIES",
     "ERROR_CATEGORIES",
+    "TRUST_ROLES",
+    "HISTORY_DIRECTIONS",
+    "HISTORY_STATES",
     "AbeSystemRecord",
     "IssuedKeyRecord",
     "AuditEvent",
+    "TrustedSignerRecord",
+    "DistributionHistoryRecord",
     "AbeStore",
 ]

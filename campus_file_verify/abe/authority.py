@@ -7,19 +7,43 @@ import os
 import secrets
 import shutil
 import struct
-import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
 
 from ..config import AppPaths
+from ..fileops import atomic_write_bytes, file_lock
+from ..path_safety import PathPolicyError, is_within as _path_is_within
 from ..timeutil import format_timestamp
-from . import keyfiles, kpabe
+from . import keyfiles, kpabe, public_params
+from .aa_signing import AASigningStore
+from .backup import (
+    BACKUP_MANIFEST_NAME,
+    BackupSelection,
+    BackupValidationError,
+    build_backup_manifest,
+    copy_validation_to_directory,
+    scan_backup_root,
+    snapshot_sqlite_database,
+    validate_backup_directory,
+    write_backup_manifest,
+)
+from .directories import DistributionConfig
 from .adaptation import RecipientKey, build_recipient_policy
 from .errors import (
     ABEAuthorityError,
+    ABEKeyFileError,
+    ABESigningError,
     ABEStoreError,
     ABEValidationError,
 )
+from .public_params import PublicParametersManifest
+from .transactions import (
+    PublicFileTransactionError,
+    commit_public_parameter_group,
+    recover_pending_public_parameter_transactions,
+)
+from .trust import register_trusted_public_key
 from .keyfiles import LoadedMasterSecretKey
 from .kpabe import MasterSecretKey, PublicKey
 from .pairing import RandomBelow
@@ -29,18 +53,36 @@ from .store import AbeStore, AbeSystemRecord, IssuedKeyRecord
 RECIPIENT_KEY_SUFFIX = ".cfvakey"
 
 
+def _abe_write_locked(method):
+    """对会改变 ABE 数据目录文件的操作加跨进程写锁。"""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with file_lock(self._abe_lock_path()):
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 @dataclass(frozen=True, slots=True)
 class AbePublicContext:
     """发送者/接收者检查参数时使用的公开上下文。
 
     ``system`` 为 ``None`` 表示当前数据目录只导入了公开参数（发送者模式），
-    没有属性权威系统记录和主私钥。
+    没有属性权威系统记录和主私钥。``trust_state`` 区分本机 AA
+    （``aa_system``）、经可信 AA 公钥验证的签名参数（``aa_signed``）以及
+    旧版未认证的 pk+schema 文件（``legacy_unsigned``）。
     """
 
     params_id: str
     schema: AttributeSchema
     public_key: PublicKey
     system: AbeSystemRecord | None = None
+    trust_state: str = "unknown"
+    system_id: str = ""
+    signer_key_id: str = ""
+    audit_saved: bool = True
+    audit_error: str = ""
 
     @property
     def schema_version(self) -> int:
@@ -85,6 +127,18 @@ class RestoreResult:
     context: AbePublicContext
     audit_saved: bool = True
     audit_error: str = ""
+    msk_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SignedPublicParametersResult:
+    manifest_path: Path
+    aa_public_key_path: Path | None
+    signer_key_id: str
+    system_id: str
+    manifest_sha256: str
+    audit_saved: bool = True
+    audit_error: str = ""
 
 
 class AbeAuthority:
@@ -94,11 +148,26 @@ class AbeAuthority:
         self.paths = paths
         self.store = store
         self.store.initialize()
+        self.directories = DistributionConfig(paths, store)
+        self._aa_signing = AASigningStore(paths)
+        self._recover_public_parameter_transaction()
 
     # ----------------------------------------------------------- 系统状态
 
     def system_record(self) -> AbeSystemRecord | None:
         return self.store.get_system()
+
+    def _abe_lock_path(self) -> Path:
+        return self.paths.abe_data_dir.parent / f".{self.paths.abe_data_dir.name}.cfv-abe.lock"
+
+    def _recover_public_parameter_transaction(self) -> None:
+        try:
+            with file_lock(self._abe_lock_path()):
+                recover_pending_public_parameter_transactions(
+                    self.paths.abe_data_dir
+                )
+        except PublicFileTransactionError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
 
     def _require_system(self) -> AbeSystemRecord:
         record = self.store.get_system()
@@ -107,21 +176,80 @@ class AbeAuthority:
         return record
 
     def public_parameter_files_present(self) -> bool:
-        return self.paths.abe_pk_path.exists() or self.paths.abe_schema_path.exists()
+        return (
+            self.paths.abe_pk_path.exists()
+            or self.paths.abe_schema_path.exists()
+            or self.paths.abe_public_parameters_manifest_path.exists()
+        )
+
+    def _trusted_aa_record(self, signer_key_id: str):
+        record = self.store.get_trusted_signer(signer_key_id, role="aa")
+        if record is None:
+            raise ABEAuthorityError(
+                "公开参数清单的签名者不是已信任的 AA。请先通过独立可信渠道导入 AA "
+                "验签公钥并核对公钥指纹。"
+            )
+        if record.status != "trusted":
+            raise ABEAuthorityError("公开参数清单的 AA 签名公钥已被撤销信任。")
+        return record
+
+    def _load_signed_manifest(self, raw: bytes) -> PublicParametersManifest:
+        # 第一遍只做清单自身完整性和签名格式验证，用于取得待核对签名者指纹；
+        # 第二遍必须使用本地已信任 AA 公钥验证，绝不把清单自带公钥当信任根。
+        parsed = public_params.manifest_from_bytes(raw)
+        trusted = self._trusted_aa_record(parsed.signer_key_id)
+        try:
+            return public_params.manifest_from_bytes(
+                raw, trusted_public_key_pem=trusted.public_key_pem
+            )
+        except ABEAuthorityError as exc:
+            raise ABEAuthorityError(f"已签名公开参数校验失败：{exc}") from exc
+
+    def _aa_signing_key_id(self) -> str:
+        """读取本机 AA 验签公钥指纹；不要求私钥/OS 保管库可解锁。"""
+        try:
+            from ..crypto import (
+                load_public_key as load_rsa_public_key,
+                public_key_fingerprint,
+            )
+
+            public_key = load_rsa_public_key(
+                self._aa_signing.public_key_path.read_bytes()
+            )
+            return public_key_fingerprint(public_key)
+        except Exception:
+            return ""
+
+    def _system_id(self, *, create: bool) -> str:
+        stored = self.store.get_setting("system_id")
+        if stored:
+            if len(stored) != 32 or any(c not in "0123456789abcdef" for c in stored):
+                raise ABEAuthorityError("已保存的 AA 系统 ID 格式损坏。")
+            return stored
+        if not create:
+            return ""
+        system_id = public_params.new_system_id()
+        self.store.set_setting("system_id", system_id)
+        return system_id
 
     def load_public_context(self) -> AbePublicContext:
         """读取本机公开参数。
 
-        存在属性权威系统记录时按记录校验参数指纹和属性字典版本；没有记录但
-        ``pk.json`` 与 ``schema.json`` 同时存在时，按“仅有公开参数的发送者模式”
-        加载，不要求 msk。
+        存在属性权威系统记录时按记录校验参数指纹和属性字典版本；没有记录时
+        优先验证 AA 签名清单（``public-parameters.json``），只有旧版
+        ``pk.json + schema.json`` 时以 legacy 未认证发送者模式加载。
         """
         record = self.store.get_system()
         pk_present = self.paths.abe_pk_path.exists()
         schema_present = self.paths.abe_schema_path.exists()
-        if record is None and not pk_present and not schema_present:
+        manifest_present = self.paths.abe_public_parameters_manifest_path.exists()
+        if record is None and not pk_present and not schema_present and not manifest_present:
             raise ABEAuthorityError(
                 "ABE 系统尚未初始化，且本机没有已导入的公开参数。"
+            )
+        if record is None and manifest_present and not (pk_present and schema_present):
+            raise ABEAuthorityError(
+                "已签名公开参数不完整，需要同时保留 pk.json、schema.json 和清单。"
             )
         if record is None and not (pk_present and schema_present):
             raise ABEAuthorityError(
@@ -144,6 +272,31 @@ class AbeAuthority:
                 schema=schema,
                 public_key=public_key,
                 system=record,
+                trust_state="aa_system",
+                signer_key_id=self._aa_signing_key_id(),
+            )
+        if manifest_present:
+            try:
+                raw = self.paths.abe_public_parameters_manifest_path.read_bytes()
+            except OSError as exc:
+                raise ABEAuthorityError("无法读取 AA 签名公开参数清单。") from exc
+            manifest = self._load_signed_manifest(raw)
+            if manifest.schema.to_json_bytes() != schema.to_json_bytes():
+                raise ABEAuthorityError(
+                    "pk.json/schema.json 与 AA 签名清单不一致，拒绝加载未认证参数。"
+                )
+            if manifest.params_id != kpabe.public_key_fingerprint(public_key):
+                raise ABEAuthorityError(
+                    "pk.json 与 AA 签名清单的公钥参数指纹不一致。"
+                )
+            return AbePublicContext(
+                params_id=manifest.params_id,
+                schema=manifest.schema,
+                public_key=manifest.public_key,
+                system=None,
+                trust_state="aa_signed",
+                system_id=manifest.system_id,
+                signer_key_id=manifest.signer_key_id,
             )
         params_id = kpabe.public_key_fingerprint(public_key)
         return AbePublicContext(
@@ -151,10 +304,12 @@ class AbeAuthority:
             schema=schema,
             public_key=public_key,
             system=None,
+            trust_state="legacy_unsigned",
         )
 
     # --------------------------------------------------------------- 初始化
 
+    @_abe_write_locked
     def initialize(
         self,
         password: str,
@@ -189,10 +344,11 @@ class AbeAuthority:
         self.paths.abe_keys_dir.mkdir(parents=True, exist_ok=True)
 
         saved: list[Path] = []
+        aa_signing_existed = self._aa_signing.files_present()
         try:
-            schema.save(self.paths.abe_schema_path)
+            schema.save(self.paths.abe_schema_path, overwrite=False)
             saved.append(self.paths.abe_schema_path)
-            keyfiles.save_public_key(self.paths.abe_pk_path, public_key)
+            keyfiles.save_public_key(self.paths.abe_pk_path, public_key, overwrite=False)
             saved.append(self.paths.abe_pk_path)
             keyfiles.save_master_secret_key(
                 self.paths.abe_msk_path,
@@ -200,8 +356,11 @@ class AbeAuthority:
                 password,
                 params_id=params_id,
                 schema_version=None,
+                overwrite=False,
             )
             saved.append(self.paths.abe_msk_path)
+            # AA 签名身份独立于 ABE msk；init 时一并生成，备份才能覆盖它。
+            self._aa_signing.ensure_signer()
 
             record = AbeSystemRecord(
                 params_id=params_id,
@@ -217,6 +376,16 @@ class AbeAuthority:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if not aa_signing_existed:
+                for path in (
+                    self._aa_signing.private_key_path,
+                    self._aa_signing.public_key_path,
+                    self._aa_signing.vault_path,
+                ):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise
 
         audit_saved, audit_error = self._audit_best_effort(
@@ -228,6 +397,8 @@ class AbeAuthority:
                 schema=schema,
                 public_key=public_key,
                 system=record,
+                trust_state="aa_system",
+                signer_key_id=self._aa_signing_key_id(),
             ),
             schema_path=self.paths.abe_schema_path,
             pk_path=self.paths.abe_pk_path,
@@ -255,6 +426,7 @@ class AbeAuthority:
     def default_recipient_key_path(self, key_id: str) -> Path:
         return self.paths.abe_keys_dir / f"{key_id}{RECIPIENT_KEY_SUFFIX}"
 
+    @_abe_write_locked
     def issue_recipient_key(
         self,
         recipient_id: str,
@@ -293,7 +465,11 @@ class AbeAuthority:
             target = self.default_recipient_key_path(key_id)
         else:
             target = Path(output_path).expanduser().resolve()
-        if is_within(target, self.paths.distribution_dir):
+        try:
+            effective_distribution = self.directories.effective_directory()
+        except PathPolicyError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
+        if is_within(target, effective_distribution):
             raise ABEAuthorityError(
                 "接收者密钥文件不能保存到分发目录；请选择分发目录之外的位置。"
             )
@@ -376,6 +552,7 @@ class AbeAuthority:
             raise ABEAuthorityError("无法导出属性字典。") from exc
         return target
 
+    @_abe_write_locked
     def import_public_parameters(
         self,
         pk_path: str | Path,
@@ -397,10 +574,12 @@ class AbeAuthority:
                 "当前数据目录存在主私钥文件，不能仅导入公开参数。"
             )
         if (
-            self.paths.abe_pk_path.exists() or self.paths.abe_schema_path.exists()
+            self.paths.abe_pk_path.exists()
+            or self.paths.abe_schema_path.exists()
+            or self.paths.abe_public_parameters_manifest_path.exists()
         ) and not overwrite:
             raise ABEAuthorityError(
-                "本机已有公开参数或属性字典，如需替换请确认覆盖。"
+                "本机已有公开参数、属性字典或已签名清单，如需替换请确认覆盖。"
             )
         source_pk = Path(pk_path).expanduser().resolve()
         source_schema = Path(schema_path).expanduser().resolve()
@@ -419,33 +598,214 @@ class AbeAuthority:
         params_id = kpabe.public_key_fingerprint(public_key)
         self.paths.abe_data_dir.mkdir(parents=True, exist_ok=True)
         try:
-            with tempfile.TemporaryDirectory(
-                dir=str(self.paths.abe_data_dir),
-                prefix=".cfv-public-import-",
-            ) as temporary:
-                temporary_dir = Path(temporary)
-                temp_pk = temporary_dir / "pk.json"
-                temp_schema = temporary_dir / "schema.json"
-                keyfiles.save_public_key(temp_pk, public_key)
-                schema.save(temp_schema)
-                os.replace(temp_pk, self.paths.abe_pk_path)
-                os.replace(temp_schema, self.paths.abe_schema_path)
-        except OSError as exc:
-            raise ABEAuthorityError("无法保存导入的公开参数。") from exc
+            commit_public_parameter_group(
+                self.paths.abe_data_dir,
+                writes={
+                    "pk.json": keyfiles.public_key_bytes(public_key),
+                    "schema.json": schema.to_json_bytes(),
+                },
+                removes=("public-parameters.json",),
+                overwrite=overwrite,
+            )
+        except PublicFileTransactionError as exc:
+            raise ABEAuthorityError(f"无法成组保存导入的公开参数：{exc}") from exc
+        audit_saved, audit_error = self._audit_best_effort(
+            "public_params_import", "success"
+        )
         return AbePublicContext(
             params_id=params_id,
             schema=schema,
             public_key=public_key,
             system=None,
+            trust_state="legacy_unsigned",
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+        )
+
+    # ------------------------------------------------- 可信公开参数与信任锚
+
+    def import_trusted_aa_public_key(
+        self,
+        public_key_path: str | Path,
+        *,
+        label: str = "",
+    ):
+        """把人工核对过的 AA 验签公钥登记为公开参数信任锚。"""
+        record = register_trusted_public_key(
+            self.store,
+            role="aa",
+            path=public_key_path,
+            label=label,
+        )
+        self._audit_best_effort("trust_import", "success")
+        return record
+
+    def list_trusted_aa_public_keys(self):
+        return self.store.list_trusted_signers(role="aa")
+
+    @_abe_write_locked
+    def export_aa_signing_public_key(
+        self,
+        path: str | Path,
+        *,
+        overwrite: bool = False,
+    ) -> Path:
+        """导出 AA 公开参数验签公钥（公钥不是秘密，但需要独立可信分发）。"""
+        self._require_system()
+        try:
+            target = self._aa_signing.export_public_key(path, overwrite=overwrite)
+        except ABESigningError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
+        except FileExistsError as exc:
+            raise ABEAuthorityError("目标 AA 验签公钥文件已存在，拒绝覆盖。") from exc
+        return target
+
+    @_abe_write_locked
+    def export_signed_public_parameters(
+        self,
+        manifest_path: str | Path,
+        *,
+        overwrite: bool = False,
+    ) -> SignedPublicParametersResult:
+        """导出由独立 AA 签名密钥签署的公开参数清单。"""
+        self._require_system()
+        context = self.load_public_context()
+        if context.system is None:
+            raise ABEAuthorityError("只有属性权威数据目录可以签名导出公开参数。")
+        try:
+            signer = self._aa_signing.ensure_signer()
+        except ABESigningError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
+        system_id = self._system_id(create=True)
+        try:
+            manifest = public_params.build_manifest(
+                system_id=system_id,
+                public_key=context.public_key,
+                schema=context.schema,
+                signer=signer,
+            )
+        except ABEAuthorityError:
+            raise
+        except Exception as exc:
+            raise ABEAuthorityError("构建 AA 签名公开参数清单失败。") from exc
+        payload = public_params.manifest_bytes(manifest)
+        target = Path(manifest_path).expanduser().resolve()
+        try:
+            atomic_write_bytes(target, payload, overwrite=overwrite, mode=0o644)
+        except FileExistsError as exc:
+            raise ABEAuthorityError("目标公开参数清单已存在，拒绝覆盖。") from exc
+        except OSError as exc:
+            raise ABEAuthorityError("无法写入公开参数清单。") from exc
+        audit_saved, audit_error = self._audit_best_effort(
+            "public_params_export", "success"
+        )
+        return SignedPublicParametersResult(
+            manifest_path=target,
+            aa_public_key_path=None,
+            signer_key_id=signer.key_id,
+            system_id=system_id,
+            manifest_sha256=hashlib.sha256(payload).hexdigest(),
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+        )
+
+    @_abe_write_locked
+    def import_signed_public_parameters(
+        self,
+        manifest_path: str | Path,
+        *,
+        overwrite: bool = False,
+    ) -> AbePublicContext:
+        """用已信任 AA 公钥验证签名清单，并作为发送者公开参数导入。"""
+        if self.store.get_system() is not None:
+            raise ABEAuthorityError(
+                "当前数据目录已有属性权威系统，不能降级为仅公开参数模式。"
+            )
+        if self.paths.abe_msk_path.exists():
+            raise ABEAuthorityError(
+                "当前数据目录存在主私钥文件，不能仅导入公开参数。"
+            )
+        if (
+            self.paths.abe_pk_path.exists()
+            or self.paths.abe_schema_path.exists()
+            or self.paths.abe_public_parameters_manifest_path.exists()
+        ) and not overwrite:
+            raise ABEAuthorityError(
+                "本机已有公开参数、属性字典或已签名清单；替换需显式确认覆盖。"
+            )
+        source = Path(manifest_path).expanduser().resolve()
+        if not source.is_file():
+            raise ABEAuthorityError("选择的公开参数清单不存在或不是文件。")
+        try:
+            if source.stat().st_size > public_params.MAX_MANIFEST_BYTES:
+                raise ABEAuthorityError("公开参数清单超过大小限制。")
+            raw = source.read_bytes()
+        except ABEAuthorityError:
+            raise
+        except OSError as exc:
+            raise ABEAuthorityError("无法读取公开参数清单。") from exc
+        manifest = self._load_signed_manifest(raw)
+        self.paths.abe_data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            commit_public_parameter_group(
+                self.paths.abe_data_dir,
+                writes={
+                    "pk.json": keyfiles.public_key_bytes(manifest.public_key),
+                    "schema.json": manifest.schema.to_json_bytes(),
+                    "public-parameters.json": raw,
+                },
+                overwrite=overwrite,
+            )
+        except PublicFileTransactionError as exc:
+            raise ABEAuthorityError(f"无法成组保存已签名公开参数：{exc}") from exc
+        context = self.load_public_context()
+        audit_saved, audit_error = self._audit_best_effort(
+            "public_params_import", "success"
+        )
+        return replace(
+            context,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
         )
 
     # ----------------------------------------------------------- 备份恢复
 
+    def _swap_staged_directory(
+        self,
+        staging: Path,
+        target: Path,
+        *,
+        require_empty: bool,
+    ) -> Path | None:
+        """将暂存目录切换为目标目录；返回被替换的旧目录。"""
+        old: Path | None = None
+        if target.exists():
+            if not target.is_dir() or target.is_symlink():
+                raise OSError("目标路径不是普通目录。")
+            if require_empty and any(target.iterdir()):
+                raise OSError("目标目录非空。")
+            old = target.parent / f".{target.name}.cfv-old-{secrets.token_hex(8)}"
+            os.rename(target, old)
+        try:
+            os.rename(staging, target)
+        except OSError:
+            if old is not None and old.exists() and not target.exists():
+                try:
+                    os.rename(old, target)
+                except OSError:
+                    pass
+            raise
+        return old
+
+    @_abe_write_locked
     def backup_to(self, destination_dir: str | Path) -> BackupResult:
-        """备份当前 ABE 数据目录（含 pk、msk、schema、DB 和密钥文件）。"""
-        self._require_system()
+        """以暂存目录方式备份当前 ABE 数据目录，成功后原子切换。"""
+        record = self._require_system()
         source = self.paths.abe_data_dir.resolve()
-        destination = Path(destination_dir).expanduser().resolve()
+        try:
+            destination = self.directories.validate_backup_destination(destination_dir)
+        except PathPolicyError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
         if is_within(destination, source):
             raise ABEAuthorityError("备份目录不能位于当前 ABE 数据目录内。")
         if destination.exists():
@@ -456,9 +816,71 @@ class AbeAuthority:
         elif not destination.parent.is_dir():
             raise ABEAuthorityError("备份目标的上层目录不存在。")
         try:
-            shutil.copytree(source, destination, dirs_exist_ok=True)
+            selection = scan_backup_root(source)
+        except BackupValidationError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
+
+        staging = destination.parent / f".{destination.name}.cfv-backup-{secrets.token_hex(8)}"
+        old_destination: Path | None = None
+        try:
+            staging.mkdir()
+            try:
+                os.chmod(staging, 0o700)
+            except OSError:
+                pass
+            copy_validation_to_directory(selection, staging)
+            # 不直接复制可能正在写入的 abe.sqlite，改用 SQLite backup API
+            # 生成一致性快照；快照完成后再对 staging 计算清单摘要。
+            snapshot_db = staging / "abe.sqlite"
+            snapshot_db.unlink()
+            snapshot_sqlite_database(source / "abe.sqlite", snapshot_db)
+            try:
+                staged = scan_backup_root(staging)
+                manifest = build_backup_manifest(
+                    selection=staged,
+                    system={
+                        "params_id": record.params_id,
+                        "schema_version": record.schema_version,
+                        "created_at": record.created_at,
+                    },
+                    created_at=format_timestamp(),
+                )
+                write_backup_manifest(staging, manifest)
+                validate_backup_directory(staging)
+            except BackupValidationError as exc:
+                raise ABEAuthorityError(f"备份暂存校验失败：{exc}") from exc
+            try:
+                old_destination = self._swap_staged_directory(
+                    staging,
+                    destination,
+                    require_empty=True,
+                )
+            except OSError as exc:
+                raise ABEAuthorityError("无法完成备份目录切换。") from exc
+            staging = None  # type: ignore[assignment]
+        except ABEAuthorityError:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except BackupValidationError as exc:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+            raise ABEAuthorityError(f"备份暂存失败：{exc}") from exc
         except OSError as exc:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
             raise ABEAuthorityError("备份 ABE 数据失败。") from exc
+        if old_destination is not None:
+            shutil.rmtree(old_destination, ignore_errors=True)
+        try:
+            self.directories.remember_backup(destination)
+        except ABEStoreError as exc:
+            # 备份本身已经成功；不能因为本地记录失败而谎称备份失败。
+            return BackupResult(
+                backup_dir=destination,
+                audit_saved=False,
+                audit_error=f"备份已完成，但备份目录登记失败：{exc}",
+            )
         audit_saved, audit_error = self._audit_best_effort("backup", "success")
         return BackupResult(
             backup_dir=destination,
@@ -466,24 +888,75 @@ class AbeAuthority:
             audit_error=audit_error,
         )
 
-    def restore_from(self, backup_dir: str | Path) -> RestoreResult:
+    def _rollback_restored_target(self, target: Path, old_target: Path) -> None:
+        """恢复后验证失败时切回原目录，避免留下半恢复状态。"""
+        failed = target.parent / f".{target.name}.cfv-failed-{secrets.token_hex(8)}"
+        try:
+            if target.exists():
+                os.rename(target, failed)
+            os.rename(old_target, target)
+            shutil.rmtree(failed, ignore_errors=True)
+        except OSError:
+            # 回滚失败时不要删除旧目标，至少保留可手工恢复的目录。
+            if failed.exists() and not target.exists():
+                try:
+                    os.rename(failed, target)
+                except OSError:
+                    pass
+            raise
+
+    @_abe_write_locked
+    def restore_from(
+        self,
+        backup_dir: str | Path,
+        *,
+        admin_password: str | None = None,
+    ) -> RestoreResult:
         """从备份恢复到尚无系统的本地 ABE 数据目录。
 
-        恢复前校验备份中的系统登记、公钥指纹和属性字典版本。为避免覆盖
-        正在使用的系统，目标目录中已有系统登记时拒绝恢复。
+        先验证备份文件范围、清单摘要、系统/公钥/字典一致性；如果提供管理员
+        口令，还在切换前解锁 msk 校验参数指纹。随后把文件复制到同一文件系统
+        的暂存目录并切换；切换后验证失败会切回原数据目录。
         """
         backup = Path(backup_dir).expanduser().resolve()
         if not backup.is_dir():
             raise ABEAuthorityError("备份目录不存在。")
+        try:
+            effective_distribution = self.directories.effective_directory()
+        except PathPolicyError as exc:
+            raise ABEAuthorityError(str(exc)) from exc
+        if is_within(backup, effective_distribution) or is_within(
+            effective_distribution, backup
+        ):
+            raise ABEAuthorityError("备份目录不能与有效分发目录相互包含或相同。")
         if self.store.get_system() is not None:
             raise ABEAuthorityError(
                 "当前 ABE 系统已经初始化；请使用新的数据目录后再恢复备份。"
             )
+        target = self.paths.abe_data_dir.resolve()
+        if is_within(backup, target) or is_within(target, backup):
+            raise ABEAuthorityError("备份目录与当前 ABE 数据目录不能相互包含。")
+        allowed_current = {"abe.sqlite", "keys"}
+        if target.exists():
+            entries = list(target.iterdir())
+            if any(entry.name not in allowed_current for entry in entries):
+                raise ABEAuthorityError(
+                    "当前 ABE 数据目录包含未知文件，拒绝恢复；请先手动确认和清理。"
+                )
+            keys_dir = target / "keys"
+            if keys_dir.exists() and any(keys_dir.iterdir()):
+                raise ABEAuthorityError("当前 ABE 密钥目录非空，拒绝恢复。")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+
+        try:
+            selection, manifest = validate_backup_directory(backup)
+        except BackupValidationError as exc:
+            raise ABEAuthorityError(f"备份预检失败：{exc}") from exc
         backup_db = backup / "abe.sqlite"
         backup_schema = backup / "schema.json"
         backup_pk = backup / "pk.json"
         backup_msk = backup / "msk.enc"
-        backup_keys = backup / "keys"
         for path, label in (
             (backup_db, "ABE 数据库"),
             (backup_schema, "属性字典"),
@@ -492,9 +965,6 @@ class AbeAuthority:
         ):
             if not path.is_file():
                 raise ABEAuthorityError(f"备份缺少{label}。")
-        if not backup_keys.is_dir():
-            raise ABEAuthorityError("备份缺少接收者密钥目录。")
-
         try:
             backup_record = AbeStore(backup_db).get_system()
             if backup_record is None:
@@ -511,37 +981,75 @@ class AbeAuthority:
             raise ABEAuthorityError("备份公钥与系统参数指纹不一致。")
         if backup_schema_obj.version != backup_record.schema_version:
             raise ABEAuthorityError("备份属性字典版本与系统登记不一致。")
-
-        target = self.paths.abe_data_dir.resolve()
-        if is_within(backup, target) or is_within(target, backup):
-            raise ABEAuthorityError("备份目录与当前 ABE 数据目录不能相互包含。")
-        allowed_current = {"abe.sqlite", "keys"}
-        if target.exists():
-            entries = list(target.iterdir())
-            if any(entry.name not in allowed_current for entry in entries):
-                raise ABEAuthorityError(
-                    "当前 ABE 数据目录包含未知文件，拒绝恢复；请先手动确认和清理。"
+        if manifest is not None:
+            system = manifest.get("system")
+            if not isinstance(system, dict) or (
+                system.get("params_id") != backup_record.params_id
+                or system.get("schema_version") != backup_record.schema_version
+                or system.get("created_at") != backup_record.created_at
+            ):
+                raise ABEAuthorityError("备份清单中的系统信息与数据库不一致。")
+        msk_verified = False
+        if admin_password is not None:
+            if not isinstance(admin_password, str) or not admin_password:
+                raise ABEAuthorityError("用于验证备份主私钥的管理员口令不能为空。")
+            try:
+                loaded_msk = keyfiles.load_master_secret_key(
+                    backup_msk,
+                    admin_password,
                 )
-            keys_dir = target / "keys"
-            if keys_dir.exists() and any(keys_dir.iterdir()):
-                raise ABEAuthorityError("当前 ABE 密钥目录非空，拒绝恢复。")
-            for entry in entries:
-                if entry.is_dir() and entry.name == "keys":
-                    entry.rmdir()
-                else:
-                    entry.unlink()
-        else:
-            target.mkdir(parents=True, exist_ok=True)
+            except (ABEKeyFileError, OSError) as exc:
+                raise ABEAuthorityError("备份主私钥无法用管理员口令解锁或已损坏。") from exc
+            if loaded_msk.params_id != backup_record.params_id:
+                raise ABEAuthorityError("备份主私钥的参数指纹与系统登记不一致。")
+            msk_verified = True
+
+        staging = target.parent / f".{target.name}.cfv-restore-{secrets.token_hex(8)}"
         try:
-            shutil.copytree(backup, target, dirs_exist_ok=True)
+            staging.mkdir()
+            copy_validation_to_directory(selection, staging)
+            manifest_path = backup / BACKUP_MANIFEST_NAME
+            if manifest_path.is_file():
+                shutil.copy2(manifest_path, staging / BACKUP_MANIFEST_NAME)
+            try:
+                validate_backup_directory(staging)
+            except BackupValidationError as exc:
+                raise ABEAuthorityError(f"恢复暂存校验失败：{exc}") from exc
+            # 清单只属于备份目录，不进入运行中的 ABE 数据目录，否则再次备份
+            # 会把它识别为未知根文件。
+            (staging / BACKUP_MANIFEST_NAME).unlink(missing_ok=True)
+        except ABEAuthorityError:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except (OSError, BackupValidationError) as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise ABEAuthorityError("准备 ABE 备份恢复暂存失败。") from exc
+
+        try:
+            old_target = self._swap_staged_directory(
+                staging,
+                target,
+                require_empty=False,
+            )
+            staging = None  # type: ignore[assignment]
         except OSError as exc:
-            raise ABEAuthorityError("恢复 ABE 备份失败。") from exc
-        context = self.load_public_context()
+            shutil.rmtree(staging, ignore_errors=True)
+            raise ABEAuthorityError("无法完成恢复目录切换。") from exc
+        if old_target is None:  # pragma: no cover - 当前目录通常由初始化器创建
+            raise ABEAuthorityError("缺少可回滚的原 ABE 数据目录。")
+        try:
+            self.store.initialize()
+            context = self.load_public_context()
+        except BaseException:
+            self._rollback_restored_target(target, old_target)
+            raise
+        shutil.rmtree(old_target, ignore_errors=True)
         audit_saved, audit_error = self._audit_best_effort("restore", "success")
         return RestoreResult(
             context=context,
             audit_saved=audit_saved,
             audit_error=audit_error,
+            msk_verified=msk_verified,
         )
 
     # --------------------------------------------------------------- 审计
@@ -588,13 +1096,10 @@ def recipient_attributes_digest(
 
 
 def is_within(path: str | Path, directory: str | Path) -> bool:
-    """判断路径是否等于或位于 directory 内（不要求路径实际存在）。"""
-    candidate = Path(path).expanduser().resolve()
-    root = Path(directory).expanduser().resolve()
+    """兼容入口：委托统一路径比较，处理大小写/链接/包含关系。"""
     try:
-        candidate.relative_to(root)
-        return True
-    except ValueError:
+        return _path_is_within(path, directory)
+    except PathPolicyError:
         return False
 
 
@@ -605,6 +1110,7 @@ __all__ = [
     "IssuedKeyResult",
     "BackupResult",
     "RestoreResult",
+    "SignedPublicParametersResult",
     "AbeAuthority",
     "public_key_fingerprint_matches",
     "recipient_attributes_digest",

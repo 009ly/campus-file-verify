@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 日期 | 2026-12-17 |
-| 适用代码 | `campus_file_verify/abe/hybrid.py`、`envelope.py`、`keyfiles.py`、`service.py` |
-| 适用密文包版本 | format version 1、ABE ciphertext version 1、manifest version 1 |
+| 文档版本 | v1.1（2026-12-21 增补 v2 签名清单、公开显示名和 AA/密钥文件） |
+| 日期 | 2026-12-17（基线）；2026-12-21（0.3.0 增补） |
+| 适用代码 | `campus_file_verify/abe/hybrid.py`、`envelope.py`、`package_signature.py`、`keyfiles.py`、`public_params.py`、`service.py` |
+| 适用密文包版本 | format version 1/2、ABE ciphertext version 1、manifest version 1/2 |
 | 适用套件 | `fabesa-fig4-kpabe-mcl-bn254-v1` |
-| 相关文件 | [实现计划](abe-distribution-implementation-plan.md) §4.4–§4.6、§6.2；[README](../README.md) |
+| 相关文件 | [实现计划](abe-distribution-implementation-plan.md) §4.4–§4.6、§6.2；[ADR-0005](adr/0005-v2-sender-signature-and-trusted-contacts.md)；[README](../README.md) |
 
 > 本文描述的是**当前实现的字节级格式**，不是未来兼容承诺；任何字段、版本或算法变更都应升级版本号并同步修改测试和本说明。
 
@@ -39,12 +39,12 @@ CFVABE (6 bytes ASCII)
 | 字段 | 类型/取值 | 说明 |
 |---|---|---|
 | `format` | 字符串 `cfv-abe-envelope` | 格式标识 |
-| `version` | 整数 `1` | 密文包格式版本 |
+| `version` | 整数 `1` 或 `2` | 密文包格式版本：1=旧版未签名清单；2=发送者签名清单（签名仍在加密清单内） |
 | `suite` | 字符串 `fabesa-fig4-kpabe-mcl-bn254-v1` | ABE 套件标识 |
 | `params_id` | 64 位小写十六进制字符串 | 公钥参数指纹（见 §6） |
 | `schema_version` | 正整数 | 属性字典版本 |
 | `package_id` | 32 位小写十六进制字符串 | 16 字节随机包 ID |
-| `file_name` | 字符串 | 公开显示文件名；禁止路径分隔符、控制字符、`.`/`..`，最长 255 字符，NFC 规范化 |
+| `file_name` | 字符串 | 公开显示文件名；禁止路径分隔符、控制字符、`.`/`..`，最长 255 字符，NFC 规范化。v1 与加密清单文件名一致；v2 可由发送者自定义公开显示名，此时原文件名仅保存在加密清单中 |
 | `required_attribute_names` | 字符串数组 | 受发送条件限制的属性维度名称；无重复、无空字符串；当前按属性字典顺序产生 |
 | `sections` | 对象 | 必须且只能包含下面三个键，每个值是 `{offset, length}` |
 
@@ -68,9 +68,9 @@ header_digest = SHA-256(header_json_bytes)   # 32 bytes
 
 ### 2.2 公开信息边界
 
-公开可见：文件显示名、受限属性名称、包 ID、套件/版本、公钥指纹、属性字典版本、分节长度。分节长度会暴露 ABE 属性分量数量、密文总量和按填充桶取整后的文件近似大小；这是本格式的残余元数据，按实现计划 §2.3 声明。
+公开可见：文件显示名、受限属性名称、包 ID、套件/版本、公钥指纹、属性字典版本、分节长度。分节长度会暴露 ABE 属性分量数量、密文总量和按填充桶取整后的文件近似大小；这是本格式的残余元数据，按实现计划 §2.3 声明。v2 的公开头版本表明“这是一个带签名格式的包”，但签名者身份、签名值、签名者公钥、原文件名（填写自定义显示名时）和签名覆盖的摘要都在加密清单内。
 
-不进入公开头：属性值、原文件大小、原文件 SHA-256、原文件分块数、创建时间、发送者身份、备注和任何明文密钥。
+不进入公开头：属性值、原文件大小、原文件 SHA-256、原文件分块数、创建时间、发送者身份、签名值、签名者公钥、备注和任何明文密钥。未填写自定义显示名时，公开头 `file_name` 就是原显示名。
 
 ## 3. ABE 密文分节
 
@@ -107,13 +107,15 @@ u16 length_prefix + GT (384 bytes)       # ct5
 
 清单明文是规范 JSON（UTF-8）后使用 AES-256-GCM 加密的结果；`encrypted_manifest` 分节就是“密文 + 16 字节 GCM 标签”，长度由公开头给出，**没有额外长度前缀**。
 
-清单明文字段固定如下，缺少或未知字段均被拒绝：
+清单字段按 `version` 固定；公开头版本与清单版本必须配对（1↔1，2↔2），未知/错配版本拒绝。缺少、增加未知字段或字段类型错误均拒绝。
+
+v1 清单字段（version=1）：
 
 | 字段 | 说明 |
 |---|---|
 | `format` | `cfv-abe-manifest` |
 | `version` | `1` |
-| `file_name` | 通过公开文件名校验的原文件名 |
+| `file_name` | 通过公开文件名校验的原文件名（必须等于公开头 `file_name`） |
 | `original_size` | 原文件字节数（≥0） |
 | `sha256` | 原文件 SHA-256，64 位小写十六进制 |
 | `chunk_size` | 固定 4 MiB（4,194,304 字节） |
@@ -122,11 +124,66 @@ u16 length_prefix + GT (384 bytes)       # ct5
 | `padding` | 固定字符串 `zeros` |
 | `created_at` | 清单创建时间字符串 |
 
-清单明文最大 1 MiB；解密后超过限制或 JSON 字段不合法均拒绝。
+v2 清单继承上述基础字段，但 `version=2`，并增加：
+
+| 字段 | 说明 |
+|---|---|
+| `schema_sha256` | 64 位小写十六进制，发送者所用属性字典规范 JSON 的 SHA-256；由 AA 签名公开参数清单可进一步验证来源 |
+| `signature` | 发送者签名对象，字段和规范对象见 §4.1.1、§4.2.1 |
+
+v2 的 `file_name` 是**原文件名**；公开头 `file_name` 是公开显示名（未自定义时两者相同）。v2 不要求两者相同；签名同时覆盖公开头摘要（含显示名）和清单字段（含原文件名），因此不能互相替换或篡改。v2 清单仍受 AES-256-GCM 保护，签名者公钥、签名值、原文件名等都不在公开头。清单明文最大 1 MiB；解密后超过限制或 JSON 字段不合法均拒绝。
+
+### 4.1.1 v2 签名对象
+
+| 字段 | 说明 |
+|---|---|
+| `algorithm` | 固定字符串 `RSA-PSS-SHA256` |
+| `key_id` | 64 位小写十六进制，发送者 RSA 公钥 SubjectPublicKeyInfo DER 的 SHA-256 指纹 |
+| `public_key_pem` | 发送者 RSA 公钥 PEM（与 key_id 匹配；不自动作为本地信任锚） |
+| `value` | RSA-PSS 签名值，Base64 文本；长度为该公钥模数字节数的 Base64 |
+
+签名对象所在清单字段不做“签名自证”：验证者必须先用本地可信联系人中对应 `key_id` 的公钥验证签名，或用人工确认产生的“未曾信任”状态继续（见系统设计 §11、ADR-0005）。
 
 ### 4.2 加密参数
 
 清单使用 AES-256-GCM（96-bit nonce、128-bit 标签）。密钥、nonce 和 AAD 见 §6。
+
+### 4.2.1 v2 签名对象规范 JSON
+
+签名对象不是清单字段原文，而是以下字段按规范 JSON（UTF-8、键排序、无空格）编码后的字节摘要。`signature_algorithm`/`SIGNATURE_DOMAIN` 作为域分离，防止与登记签名或其他对象混用。
+
+```json
+{
+  "abe_ciphertext_sha256": "<64 位小写 hex>",
+  "chunk_count": 128,
+  "chunk_size": 4194304,
+  "created_at": "<字符串>",
+  "file_name": "<原文件名>",
+  "format": "cfv-abe-manifest",
+  "header_sha256": "<64 位小写 hex>",
+  "header_version": 2,
+  "manifest_version": 2,
+  "original_size": 123,
+  "padded_size": 67108864,
+  "package_id": "<32 位小写 hex>",
+  "padding": "zeros",
+  "params_id": "<64 位小写 hex>",
+  "required_attribute_names": ["<名称>"],
+  "schema_sha256": "<64 位小写 hex>",
+  "schema_version": 1,
+  "sha256": "<原文件 64 位小写 hex>",
+  "signature_algorithm": "RSA-PSS-SHA256",
+  "signature_domain": "cfv-abe/v2/package-signature",
+  "signer_key_id": "<64 位小写 hex>",
+  "signer_public_key_pem": "<PEM 文本>",
+  "suite": "fabesa-fig4-kpabe-mcl-bn254-v1"
+}
+```
+
+- `header_sha256` 是公开头规范 JSON 字节的 SHA-256（§2.1）；`abe_ciphertext_sha256` 是 ABE 密文分节字节的 SHA-256。
+- RSA-PSS 使用 MGF1+SHA-256、盐长度 32 字节；签名的输入采用 `Prehashed(SHA-256)`，等价于先对上述规范 JSON 求 SHA-256 再签名。输出签名值 Base64 存入清单 `signature.value`。
+- 发布时先用与真实 RSA 签名等长的占位 `value` 构造清单以确定加密清单长度，再计算公开头摘要/ABE 摘要并对最终对象签名；最终 `value` 长度必须与占位一致。清单内签名值不在签名对象中。
+- v2 的公开头版本、清单版本、算法、签名者 key_id/公钥全部参与签名；v1 不包含此对象，v1/v2 不能互换或降级。
 
 ## 5. 文件分块分节
 
@@ -184,8 +241,8 @@ AES-GCM 密钥为 256 bit，nonce 为 96 bit，标签为 128 bit；清单和文�
 
 - `params_id = SHA-256` 对套件标识和公钥 `g2_b1`、`g2_b2`、`e(g1,g2)^alpha` 的域分离规范编码计算；具体构造在 `kpabe.public_key_fingerprint()` 与 `pairing.py` 中。
 - 公开头、清单和文件块共同绑定 `params_id`；接收者密钥文件也携带 `params_id`，参数不一致会在解密前被拒绝。
-- 发布器先写同目录下的临时文件，写完公开头、两个分节和全部分块后进行 `flush`、`fsync`，再用 `os.replace` 原子替换目标；默认拒绝覆盖已有目标。任何异常都会清理临时文件，不会留下有效的半成品 `.cfvabe`。
-- 扫描公开列表时只读公开头、不执行解密；损坏或非 `.cfvabe` 文件不会被当作有效密文包。
+- 发布器先写同目录下的临时文件，写完公开头、两个分节和全部分块后进行 `flush`、`fsync`，再经 `fileops` 的原子 no-clobber 提交；目标已存在时失败而不覆盖，不能保证 no-clobber 的文件系统直接拒绝发布。任何异常都会清理本次临时文件，不会留下有效的半成品 `.cfvabe`。
+- 扫描公开列表时只读公开头、不执行解密；损坏或非 `.cfvabe` 文件被跳过。列表中的“结构可解析/带签名”不等于已解密认证，发送者身份与签名状态在领取时验证。
 
 ## 8. 密钥文件格式
 
@@ -202,7 +259,7 @@ AES-GCM 密钥为 256 bit，nonce 为 96 bit，标签为 128 bit；清单和文�
 | `g2_b1`, `g2_b2` | G2 点，十六进制规范编码（各 64 字节） |
 | `egg_alpha` | GT 元素，十六进制规范编码（384 字节） |
 
-`pk.json` 可公开导出和导入发送者数据目录。它不包含 AA 签名或证书；来源真实性由分发过程中的本地信任决定（见实现计划 §3.6、§4.8）。
+`pk.json` 可公开导出和导入发送者数据目录。它本身不包含 AA 签名或证书；0.3.0 的新流程可在 `public-parameters.json` 中嵌入同一公钥/字典内容并由 AA 独立签名密钥签名（§10），未使用签名清单时公开上下文标记为 `legacy_unsigned`。
 
 ### 8.2 受保护密钥文件（`msk.enc`、`.cfvakey`）
 
@@ -232,10 +289,34 @@ AES-GCM 密钥为 256 bit，nonce 为 96 bit，标签为 128 bit；清单和文�
 ## 9. 兼容性与拒绝规则
 
 - 未知的 `format`、`version`、`suite`、套件不匹配、`params_id`/`schema_version` 不一致均拒绝；不会忽略未知字段。
-- 公开头非规范 JSON、长度超限、分节越界/不连续、ABE 群元素非法、清单认证失败、文件块认证失败、块数/块大小不一致、摘要不一致均失败。
-- 解密输出采用两遍处理：先校验 ABE 解密、清单、所有文件块和原文件 SHA-256，全部通过后才在第二遍写入用户选择的输出文件；失败不会留下部分明文，且不覆盖已有输出。
-- 本版没有格式降级和跨版本迁移路径；格式升级需要新版本号和相应测试。
+- `version` 只允许 1/2；v1 公开头只能配 v1 清单，v2 公开头只能配 v2 清单；未知版本、清单/头错配和算法降级拒绝。旧 v1 包仍按原规则读取，没有为 v2 重写 v1 字段。
+- 公开头非规范 JSON、长度超限、分节越界/不连续、ABE 群元素非法、清单认证失败、v2 签名无效、文件块认证失败、块数/块大小不一致、摘要不一致均失败；v1 公开头/清单文件名必须一致。
+- 解密输出采用两遍处理：先校验 ABE 解密、清单认证、v2 发送者签名及本地信任状态、所有文件块和原文件 SHA-256；全部通过后才在输出同目录 staging 写入，再 no-clobber 发布。失败不会留下最终明文，且不覆盖已有输出。
+- 加密清单中的签名者公钥不自动成为本地信任根；接收者需提前通过 `trusted_signers(role='sender')` 登记。旧 v1 包标记未签名，严格模式可拒绝。v2 签名不提供可信时间戳或现实身份证明。
+- 本版没有自动格式降级；不能为了读取 v2 包而回退成 v1 解析。低层/CLI 仍可显式生成 v1 未签名包（无 signer），但 UI 与列表会显示未认证。
+
+## 10. AA 签名公开参数与签名密钥文件
+
+### 10.1 `public-parameters.json`
+
+AA 用独立 RSA 签名身份对公开参数清单签名；该文件不改变 `pk.json`/`schema.json` 的旧格式，也不改变 v1/v2 密文包解析字段。清单字段和签名对象见 [需求增补](abe-requirements-addendum.md) §8/系统设计 §11，核心字段为：
+
+- `format = cfv-abe-public-parameters`、`version = 1`、`signature_domain = cfv-abe/public-parameters/v1`、`signature_algorithm = RSA-PSS-SHA256`；
+- `system_id`（32 位小写十六进制）、`suite`、`params_id`、`schema_version`、`schema_sha256`、`public_key_sha256`；
+- `created_at`、`signer_key_id`、`signer_public_key_pem`、`signature`（Base64）；
+- `public_key`（同 `pk.json` 字段）和 `schema`（同 `schema.json` 字段）。
+
+解析时先按规范 JSON 检查字段集合、摘要/指纹一致性，再用本地预置的 AA 验签公钥验证签名，最后才写入 `pk.json`、`schema.json` 和清单。导入失败不改变现有文件（见系统设计 §11 的成组事务/恢复）。清单本身不是证书，不能证明 AA 的现实世界身份。
+
+### 10.2 签名身份文件
+
+- `aa-signing.pem`：AA 公开参数签名私钥，PKCS#8 加密 PEM；
+- `aa-signing.pub.pem`：对应 RSA 公钥；
+- `aa-signing.vault.json`：Windows DPAPI 封装的随机保管密钥，绑定当前 Windows 用户/机器；
+- 顶层 `keys/signing-<id>.pem` 同样为 PKCS#8 加密签名私钥，`signing-<id>.vault.json` 为 DPAPI 保管库。私钥缺失/保护库不可用不会自动生成新密钥；旧版明文 PEM 需先显式迁移。具体状态、备份和迁移规则见 [ADR-0006](adr/0006-os-vault-signing-key-protection.md)。
+
+以上密钥文件都不是 KP-ABE 密文的一部分，不进入分发目录公开面；不得把 `.pem`、`.vault.json` 或 `.cfvakey` 放到共享分发目录。
 
 ---
 
-**文档结束。** 本文对应阶段 4 的实现及阶段 7–8 的格式/安全回归（[测试报告](abe-test-report.md)、[缺陷清单](abe-defect-list.md)）；若后续修改格式，应同步更新本文、格式版本/套件和测试。
+**文档结束。** 本文对应阶段 4 实现、阶段 7–8 格式/安全回归及 0.3.0 的 v2 签名/AA 签名扩展（[测试报告](abe-test-report.md)、[缺陷清单](abe-defect-list.md)、[实施报告](abe-p0-p1a-implementation-report.md)）；若后续修改格式，应同步更新本文、格式版本/套件和测试。

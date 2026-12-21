@@ -12,9 +12,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import os
 import secrets
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +22,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from ..fileops import atomic_write_bytes
 from .adaptation import (
     RecipientKey,
     recipient_policy_from_dict,
@@ -147,38 +146,13 @@ def _atomic_write(
     overwrite: bool,
     mode: int,
 ) -> Path:
-    target = Path(path).expanduser().resolve()
-    if target.exists() and not overwrite:
-        raise FileExistsError("目标文件已存在，拒绝覆盖。")
-    if not target.parent.is_dir():
-        raise FileNotFoundError("目标目录不存在。")
-    fd, temp_name = tempfile.mkstemp(
-        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
-    )
-    temp_path = Path(temp_name)
+    """兼容入口：委托统一的无覆盖原子提交实现。"""
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(temp_path, mode)
-        except OSError:
-            pass
-        if target.exists() and not overwrite:
-            raise FileExistsError("目标文件已存在，拒绝覆盖。")
-        os.replace(temp_path, target)
-        try:
-            os.chmod(target, mode)
-        except OSError:
-            pass
-    except BaseException:
-        try:
-            temp_path.unlink()
-        except OSError:
-            pass
-        raise
-    return target
+        return atomic_write_bytes(
+            path, payload, overwrite=overwrite, mode=mode
+        )
+    except FileExistsError:
+        raise FileExistsError("目标文件已存在，拒绝覆盖。") from None
 
 
 def _read_json_file(path: str | Path, max_bytes: int) -> Any:
@@ -245,14 +219,23 @@ def _deserialize_hex(value: Any, expected_type, deserialize, label: str):
     return result
 
 
+def public_key_bytes(public_key: PublicKey) -> bytes:
+    """返回公钥文件的规范 JSON 字节，供事务性导入/签名清单复用。"""
+    return _canonical_json(public_key_to_dict(public_key))
+
+
 def save_public_key(
     path: str | Path,
     public_key: PublicKey,
     *,
     overwrite: bool = False,
 ) -> Path:
-    payload = _canonical_json(public_key_to_dict(public_key))
-    return _atomic_write(path, payload, overwrite=overwrite, mode=0o644)
+    return _atomic_write(
+        path,
+        public_key_bytes(public_key),
+        overwrite=overwrite,
+        mode=0o644,
+    )
 
 
 def load_public_key(path: str | Path) -> PublicKey:
@@ -668,6 +651,7 @@ __all__ = [
     "LoadedMasterSecretKey",
     "public_key_to_dict",
     "public_key_from_dict",
+    "public_key_bytes",
     "save_public_key",
     "load_public_key",
     "master_secret_key_to_dict",

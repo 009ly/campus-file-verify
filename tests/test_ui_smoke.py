@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from campus_file_verify.bootstrap import Application, build_application
 from campus_file_verify.config import AppPaths
+from campus_file_verify.abe.errors import UntrustedSignerError
 from campus_file_verify.abe.service import DistributionListing, PackageInfo
+from campus_file_verify.crypto import load_public_key, public_key_fingerprint
 from campus_file_verify.ui import abe_window as abe_window_module
+from campus_file_verify.ui import main_window as main_window_module
 from campus_file_verify.ui import theme
 from campus_file_verify.ui.abe_window import AbeWindow
 from campus_file_verify.ui.dialogs import HistoryDialog, RegistrationDetailDialog
@@ -92,7 +97,7 @@ def test_history_and_detail_dialogs_open(
         toplevel.destroy()
 
 
-def test_main_window_opens_abe_window_with_four_tabs(
+def test_main_window_opens_abe_window_with_six_tabs(
     application: Application,
     tk_root: tk.Tk,
 ) -> None:
@@ -104,9 +109,16 @@ def test_main_window_opens_abe_window_with_four_tabs(
     abe_top = window._abe_window.top
     assert abe_top.winfo_exists()
     tabs = window._abe_window.notebook.tabs()
-    assert len(tabs) == 4
+    assert len(tabs) == 6
     labels = [window._abe_window.notebook.tab(tab, "text") for tab in tabs]
-    assert labels == ["属性权威", "加密发布", "领取解密", "设置/帮助"]
+    assert labels == [
+        "属性权威",
+        "加密发布",
+        "领取解密",
+        "可信公钥",
+        "分发历史",
+        "设置/帮助",
+    ]
     window._abe_window._on_close()
     tk_root.update()
     assert window._abe_window is None
@@ -144,10 +156,11 @@ def test_abe_initialized_window_builds_controls_and_public_list_columns(
     assert window.package_tree["columns"] == (
         "package_id",
         "file_name",
+        "auth",
         "required_names",
     )
     values = window.package_tree.item("0", "values")
-    assert values == ("12" * 16, "定稿.txt", "学院")
+    assert values == ("12" * 16, "定稿.txt", "v1 未签名旧版", "学院")
     assert "JNU" not in "".join(str(value) for value in values)
     assert window.recipient_decrypt_button.instate(["disabled"])
     window.top.destroy()
@@ -178,7 +191,7 @@ def test_abe_window_public_only_sender_mode(
     tk_root.update_idletasks()
     assert window._system_exists is False
     assert window._public_context is not None
-    assert window.system_state_var.get() == "仅公开参数（发送者模式）"
+    assert window.system_state_var.get() == "仅公开参数（旧版未认证）"
     assert window.init_button.instate(["disabled"])
     assert window.import_public_button.instate(["!disabled"])
     assert window.issue_button.instate(["disabled"])
@@ -243,11 +256,145 @@ def test_abe_window_imports_public_parameters_for_sender_mode(
     _wait_abe_idle(tk_root, window)
     assert window._public_context is not None
     assert window._system_exists is False
-    assert window.system_state_var.get() == "仅公开参数（发送者模式）"
+    assert window.system_state_var.get() == "仅公开参数（旧版未认证）"
     assert window.init_button.instate(["disabled"])
     assert window.import_public_button.instate(["!disabled"])
     assert window.sender_publish_button.instate(["!disabled"])
     assert not sender_paths.abe_msk_path.exists()
+    assert not errors, errors
+    window.top.destroy()
+
+
+def test_abe_window_untrusted_signer_prompts_and_retries_as_untrusted(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "untrusted.txt"
+    signer_id = "67" * 32
+    calls: list[bool] = []
+    window = AbeWindow(tk_root, application.abe)
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "askyesno",
+        lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: None,
+    )
+
+    def fake_decrypt(
+        package_path,
+        recipient_key,
+        output_path,
+        *,
+        progress=None,
+        allow_untrusted_signer=False,
+    ):
+        calls.append(allow_untrusted_signer)
+        if not allow_untrusted_signer:
+            raise UntrustedSignerError(signer_id, "-----BEGIN PUBLIC KEY-----\n")
+        return SimpleNamespace(
+            output_path=output_path,
+            file_name="source.txt",
+            original_size=3,
+            sha256="00" * 32,
+            package_id="11" * 16,
+            schema_version=1,
+            params_id="22" * 32,
+            envelope_version=2,
+            public_file_name="source.txt",
+            signature_status="untrusted",
+            signer_key_id=signer_id,
+            signer_public_key_pem="-----BEGIN PUBLIC KEY-----\n",
+            audit_saved=True,
+            audit_error="",
+            history_saved=True,
+            history_error="",
+        )
+
+    monkeypatch.setattr(window.service, "decrypt", fake_decrypt)
+    window._start_decrypt(
+        Path("package.cfvabe"),
+        object(),
+        output,
+        allow_untrusted_signer=False,
+    )
+    _wait_abe_idle(tk_root, window)
+    assert calls == [False, True]
+    assert window._last_decrypted_result is not None
+    assert window._last_decrypted_result.signature_status == "untrusted"
+    assert "未曾信任" in window.received_result_var.get()
+    window.top.destroy()
+
+
+def test_abe_window_imports_signed_public_parameters_after_trusting_aa(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    application.abe.authority.initialize("管理员口令")
+    aa_public = tmp_path / "aa-signing.pub.pem"
+    manifest = tmp_path / "public-parameters.json"
+    application.abe.authority.export_aa_signing_public_key(aa_public)
+    exported = application.abe.authority.export_signed_public_parameters(manifest)
+
+    sender_paths = AppPaths(
+        tmp_path / "sender-data",
+        distribution_dir=tmp_path / "dist",
+    )
+    sender_paths.distribution_dir.mkdir(parents=True)
+    sender_app = build_application(sender_paths)
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "showerror",
+        lambda title, message, **kwargs: errors.append((title, message)),
+    )
+    monkeypatch.setattr(
+        abe_window_module.messagebox,
+        "askyesno",
+        lambda *args, **kwargs: True,
+    )
+    answers = iter([str(aa_public), str(manifest)])
+    monkeypatch.setattr(
+        abe_window_module.filedialog,
+        "askopenfilename",
+        lambda **kwargs: next(answers),
+    )
+
+    window = AbeWindow(tk_root, sender_app.abe)
+    assert window._public_context is None
+    window._import_trusted_key("aa")
+    _wait_abe_idle(tk_root, window)
+    window._import_signed_public_parameters()
+    _wait_abe_idle(tk_root, window)
+    assert window._public_context is not None
+    assert window._public_context.trust_state == "aa_signed"
+    assert window._public_context.signer_key_id == exported.signer_key_id
+    assert window.system_state_var.get() == "仅公开参数（已签名验证）"
+    trust_rows = [
+        window.trust_tree.item(iid, "values")
+        for iid in window.trust_tree.get_children()
+    ]
+    assert any(
+        row[0] == "AA" and row[2] == exported.signer_key_id and row[3] == "可信"
+        for row in trust_rows
+    )
     assert not errors, errors
     window.top.destroy()
 
@@ -294,6 +441,15 @@ def _wait_abe_idle(root: tk.Tk, window: AbeWindow, timeout: float = 20.0) -> Non
         root.update()
         time.sleep(0.01)
     assert not window._busy, f"ABE 后台操作超时：{window.status_var.get()}"
+    root.update()
+
+
+def _wait_main_idle(root: tk.Tk, window: MainWindow, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while window._busy and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.01)
+    assert not window._busy, f"主窗口后台操作超时：{window.status_var.get()}"
     root.update()
 
 
@@ -359,7 +515,13 @@ def test_abe_window_full_background_workflow(
         lambda **kwargs: (str(exported_package),),
     )
 
-    window = AbeWindow(tk_root, application.abe)
+    created_registrations: list[object] = []
+    window = AbeWindow(
+        tk_root,
+        application.abe,
+        register_receipt=application.registration_service.register_file,
+        on_registration_created=created_registrations.append,
+    )
     window.admin_password_var.set("界面管理员口令")
     window._initialize_system()
     _wait_abe_idle(tk_root, window)
@@ -416,6 +578,35 @@ def test_abe_window_full_background_workflow(
     window._decrypt_selected_package()
     _wait_abe_idle(tk_root, window)
     assert output.read_bytes() == source.read_bytes()
+    assert window._last_decrypted_result is not None
+    assert window.register_receipt_button.instate(["!disabled"])
+
+    window._register_decrypted_file()
+    _wait_abe_idle(tk_root, window)
+    assert window._last_decrypted_registered is True
+    assert len(created_registrations) == 1
+    registered = created_registrations[0]
+    assert registered.file_name == "received.txt"
+    history_rows = [
+        window.history_tree.item(iid, "values")
+        for iid in window.history_tree.get_children()
+    ]
+    assert any(row[1] == "发件" and row[3] == "已发布" for row in history_rows)
+    assert any(row[1] == "收件" and row[3] == "已解密" for row in history_rows)
+    assert any(
+        row[1] == "收件"
+        and row[3] == "已登记"
+        and row[4] == str(registered.id)
+        for row in history_rows
+    )
+    trust_rows = [
+        window.trust_tree.item(iid, "values")
+        for iid in window.trust_tree.get_children()
+    ]
+    assert any(
+        row[0] == "发送者" and row[1] == "本机签名密钥" and row[3] == "可信"
+        for row in trust_rows
+    )
 
     # 通过界面切换到第二个分发目录并导入刚导出的密文包；导入成功后
     # 回调会自动刷新列表。
@@ -432,4 +623,190 @@ def test_abe_window_full_background_workflow(
     joined_infos = "\n".join(message for _title, message in infos)
     assert "界面完整流程内容" not in joined_infos
     assert "A-界面口令" not in joined_infos
+    window.top.destroy()
+
+
+def test_main_window_secure_send_prefills_after_integrity_check(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    tk_root.update_idletasks()
+    window.tree.selection_set(str(record.id))
+    window._on_tree_select()
+    assert window.send_button.instate(["!disabled"])
+
+    window._verify_and_send_selected()
+    assert window._busy is True
+    _wait_main_idle(tk_root, window)
+
+    assert window._abe_window is not None
+    assert window._abe_window._sender_source_registration_id == record.id
+    assert Path(window._abe_window._sender_file_path) == Path(record.file_path)
+    assert window._abe_window.sender_file_var.get() == record.file_path
+    window._abe_window._on_close()
+    tk_root.update()
+    assert window._abe_window is None
+
+
+def test_main_window_secure_send_blocks_changed_file(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+    monkeypatch,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    tk_root.update_idletasks()
+    window.tree.selection_set(str(record.id))
+    window._on_tree_select()
+
+    sample_file.write_text("文件在登记后被修改。\n", encoding="utf-8")
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showwarning",
+        lambda title, message, **kwargs: warnings.append((title, message)),
+    )
+    window._verify_and_send_selected()
+    _wait_main_idle(tk_root, window)
+
+    assert window._abe_window is None
+    assert any(title == "不能安全发送" for title, _message in warnings)
+    assert "安全发送已阻止" in window.status_var.get()
+
+
+def test_main_window_registration_runs_in_background(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+    monkeypatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    original = application.registration_service.register_file
+
+    def slow_register(path, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise AssertionError("后台登记未收到释放信号")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(application.registration_service, "register_file", slow_register)
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    window = MainWindow(tk_root, application)
+    window._pending_path = sample_file
+    window.path_var.set(str(sample_file))
+    window._register_selected_file()
+
+    assert started.wait(2)
+    assert window._busy is True
+    assert window.register_button.instate(["disabled"])
+    release.set()
+    _wait_main_idle(tk_root, window)
+
+    assert window._busy is False
+    assert len(application.database.list_registrations()) == 1
+    assert window.tree.get_children()
+    assert window.path_var.get() == ""
+    assert any(title == "登记成功" for title, _message in infos)
+
+
+def test_main_window_verification_runs_in_background(
+    application: Application,
+    sample_file,
+    tk_root: tk.Tk,
+    monkeypatch,
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    started = threading.Event()
+    release = threading.Event()
+    original = application.verification_service.verify
+
+    def slow_verify(registration_id, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise AssertionError("后台核对未收到释放信号")
+        return original(registration_id, **kwargs)
+
+    monkeypatch.setattr(application.verification_service, "verify", slow_verify)
+    window = MainWindow(tk_root, application)
+    tk_root.update_idletasks()
+    window.tree.selection_set(str(record.id))
+    window._on_tree_select()
+    window._verify_selected_file()
+
+    assert started.wait(2)
+    assert window._busy is True
+    release.set()
+    _wait_main_idle(tk_root, window)
+
+    assert window._busy is False
+    assert window.content_var.get() == "一致"
+    assert window.signature_var.get() == "通过"
+
+
+def test_main_window_refuses_close_while_background_operation_runs(
+    application: Application,
+    tk_root: tk.Tk,
+    monkeypatch,
+) -> None:
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    window = MainWindow(tk_root, application)
+    window._busy = True
+    window._on_close()
+    assert tk_root.winfo_exists()
+    assert any(title == "操作进行中" for title, _message in infos)
+    window._busy = False
+
+
+def test_main_window_exports_signing_public_key(
+    application: Application,
+    tmp_path: Path,
+    tk_root: tk.Tk,
+    monkeypatch,
+) -> None:
+    target = tmp_path / "sender-public.pem"
+    monkeypatch.setattr(
+        main_window_module.filedialog,
+        "asksaveasfilename",
+        lambda **kwargs: str(target),
+    )
+    monkeypatch.setattr(
+        main_window_module.messagebox,
+        "showinfo",
+        lambda title, message, **kwargs: None,
+    )
+    window = MainWindow(tk_root, application)
+    window._export_signing_public_key()
+    assert target.is_file()
+    exported = load_public_key(target.read_bytes())
+    assert public_key_fingerprint(exported) == application.active_key.key_id
+
+
+def test_abe_window_strict_mode_checkbox_persists_setting(
+    application: Application,
+    tk_root: tk.Tk,
+) -> None:
+    window = AbeWindow(tk_root, application.abe)
+    tk_root.update_idletasks()
+    assert window.require_signed_var.get() is False
+    window.require_signed_var.set(True)
+    window._toggle_require_signed()
+    assert application.abe.service.require_signed_packages() is True
+    window.require_signed_var.set(False)
+    window._toggle_require_signed()
+    assert application.abe.service.require_signed_packages() is False
     window.top.destroy()

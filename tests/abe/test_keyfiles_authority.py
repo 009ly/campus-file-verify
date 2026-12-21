@@ -275,9 +275,15 @@ def test_authority_issues_independent_keys_and_records_no_secret_values(
         assert attribute_value.encode("utf-8") not in database_bytes
     for key_file in (first.key_file_path, second.key_file_path, third.key_file_path):
         key_bytes = key_file.read_bytes()
+        document = json.loads(key_bytes.decode("utf-8"))
+        # 密文是随机 Base64，可能偶然出现 ASCII 属性值子串；只检查明文容器字段。
+        public_document = {
+            key: value for key, value in document.items() if key != "ciphertext"
+        }
+        public_text = json.dumps(public_document, ensure_ascii=False, sort_keys=True)
         for attribute_value in (*A_ATTRIBUTES.values(), *B_ATTRIBUTES.values()):
-            assert attribute_value.encode("utf-8") not in key_bytes
-        assert b'"alpha"' not in key_bytes
+            assert attribute_value not in public_text
+        assert '"alpha"' not in public_text
     msk_text = paths.abe_msk_path.read_text(encoding="utf-8")
     assert '"alpha"' not in msk_text
     assert "管理员口令" not in msk_text
@@ -370,7 +376,7 @@ def test_store_audit_contract_and_user_version(tmp_path) -> None:
     store.initialize()
     connection = sqlite3.connect(paths.abe_db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
     finally:
         connection.close()
 

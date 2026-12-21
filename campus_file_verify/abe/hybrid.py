@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import secrets
@@ -33,6 +35,8 @@ from .pairing import GT, gt_is_zero, serialize_gt
 
 MANIFEST_FORMAT = "cfv-abe-manifest"
 MANIFEST_FORMAT_VERSION = 1
+SIGNED_MANIFEST_FORMAT_VERSION = 2
+SIGNATURE_ALGORITHM = "RSA-PSS-SHA256"
 MAX_MANIFEST_BYTES = 1024 * 1024
 TAG_BYTES = 16
 KEY_BYTES = 32
@@ -264,27 +268,56 @@ def build_manifest(
     }
 
 
+_MANIFEST_BASE_KEYS = {
+    "format",
+    "version",
+    "file_name",
+    "original_size",
+    "sha256",
+    "chunk_size",
+    "chunk_count",
+    "padded_size",
+    "padding",
+    "created_at",
+}
+_SIGNATURE_KEYS = {"algorithm", "key_id", "public_key_pem", "value"}
+_SIGNED_MANIFEST_KEYS = _MANIFEST_BASE_KEYS | {"schema_sha256", "signature"}
+
+
 def _validate_manifest(data: Any) -> dict[str, Any]:
+    # 本函数只校验清单的结构和公开字段；v2 的 RSA-PSS 签名需由调用方在拿到
+    # 公开头摘要和 ABE 密文摘要后用 verify_package_signature 校验。
     if not isinstance(data, dict):
         raise ABEHybridError("加密清单不是 JSON 对象。")
-    required = {
-        "format",
-        "version",
-        "file_name",
-        "original_size",
-        "sha256",
-        "chunk_size",
-        "chunk_count",
-        "padded_size",
-        "padding",
-        "created_at",
-    }
+    version = data.get("version")
+    required = _MANIFEST_BASE_KEYS if version == MANIFEST_FORMAT_VERSION else (
+        _SIGNED_MANIFEST_KEYS if version == SIGNED_MANIFEST_FORMAT_VERSION else None
+    )
+    if required is None:
+        raise ABEHybridError("加密清单版本不受支持。")
     if set(data) != required:
         raise ABEHybridError("加密清单包含缺少或未知字段。")
     if data.get("format") != MANIFEST_FORMAT:
         raise ABEHybridError("加密清单格式标识不匹配。")
-    if data.get("version") != MANIFEST_FORMAT_VERSION:
-        raise ABEHybridError("加密清单版本不受支持。")
+    if version == SIGNED_MANIFEST_FORMAT_VERSION:
+        _validate_digest_hex(data.get("schema_sha256"), "清单 schema SHA-256")
+        signature = data.get("signature")
+        if not isinstance(signature, dict) or set(signature) != _SIGNATURE_KEYS:
+            raise ABEHybridError("加密清单的签名对象字段不合法。")
+        if signature.get("algorithm") != SIGNATURE_ALGORITHM:
+            raise ABEHybridError("加密清单的签名算法不受支持。")
+        _validate_digest_hex(signature.get("key_id"), "清单签名者指纹")
+        if not isinstance(signature.get("public_key_pem"), str) or not signature[
+            "public_key_pem"
+        ].strip():
+            raise ABEHybridError("加密清单的签名者公钥不合法。")
+        value = signature.get("value")
+        if not isinstance(value, str) or not value:
+            raise ABEHybridError("加密清单缺少有效签名。")
+        try:
+            base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ABEHybridError("加密清单的签名编码不合法。") from exc
     validate_public_file_name(data.get("file_name"))
     _validate_int(data.get("original_size"), "清单原文件大小")
     digest = _validate_digest_hex(data.get("sha256"), "清单文件 SHA-256")
@@ -306,7 +339,11 @@ def _validate_manifest(data: Any) -> dict[str, Any]:
 
 
 def validate_manifest(data: Any) -> dict[str, Any]:
-    """校验清单，并把底层字段错误统一转换为 :class:`ABEHybridError`。"""
+    """校验清单结构，并把底层字段错误统一转换为 :class:`ABEHybridError`。
+
+    对 v2 清单，本函数不验证 RSA-PSS 签名本身；解密路径必须额外调用
+    :func:`campus_file_verify.abe.package_signature.verify_package_signature`。
+    """
     try:
         return _validate_manifest(data)
     except ABEHybridError:
@@ -633,6 +670,8 @@ __all__ = [
     "MAX_PADDING_BUCKET",
     "MANIFEST_FORMAT",
     "MANIFEST_FORMAT_VERSION",
+    "SIGNED_MANIFEST_FORMAT_VERSION",
+    "SIGNATURE_ALGORITHM",
     "TAG_BYTES",
     "NONCE_BYTES",
     "PACKAGE_ID_BYTES",

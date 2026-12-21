@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 日期 | 2026-12-20 |
-| 适用代码 | `campus-file-verify` 0.2.0（2026-12-20 工作树；Git 提交/标签待项目负责人完成） |
-| 主要依据 | FABESA（CCS 2024 / ePrint 2024/986）Fig. 4、§3.3、定理 1/3；[实现计划](abe-distribution-implementation-plan.md) §3 |
-| 对应实现 | `campus_file_verify/abe/kpabe.py`、`msp.py`、`pairing.py`、`adaptation.py`、`schema.py`、`hybrid.py`、`envelope.py` |
+| 文档版本 | v1.1（2026-12-21 增补 v2 签名、AA 签名和密钥保管） |
+| 日期 | 2026-12-20（基线）；2026-12-21（增补） |
+| 适用代码 | `campus-file-verify` 0.3.0（2026-12-21 工作树；Git 提交/标签待项目负责人完成） |
+| 主要依据 | FABESA（CCS 2024 / ePrint 2024/986）Fig. 4、§3.3、定理 1/3；[实现计划](abe-distribution-implementation-plan.md) §3；P0/P1-A 审查计划 |
+| 对应实现 | `campus_file_verify/abe/kpabe.py`、`msp.py`、`pairing.py`、`adaptation.py`、`schema.py`、`hybrid.py`、`envelope.py`、`package_signature.py`、`public_params.py`、`aa_signing.py`、顶层 `crypto.py`/`vault.py`/`signing.py` |
 
 > 本文记录的是**已实现的密码学组合与参数**；安全性证明属于论文，本文和项目测试不构成新的形式化证明。`IND-CPA`、密文匿名性、`partially hidden` 等术语均按论文限定使用。
 
@@ -17,7 +17,7 @@
 1. **FABESA 图 4 KP-ABE** 作为 ABE 核心：密文绑定属性集合 `S`，密钥绑定访问策略 `A`。
 2. **A2BE 适配**：每个属性拆为名称和值；发送者按维度选择“具体值/不限”；公开头只写受限属性名称；接收者使用“本人值 OR 通配值”策略。
 3. **混合加密**：ABE 加密一个随机 `GT` 消息 `M`；由 `M` 经 HKDF-SHA256 派生清单密钥和文件密钥；清单和文件以 AES-256-GCM 保护。
-4. **离线本地信任模型**：AA 持有 msk；发送者只需要公开参数；接收者只需要自己的口令保护密钥文件和本机环境。
+4. **离线本地信任模型**：AA 持有 msk 和独立公开参数签名身份；发送者使用公开参数、本机 RSA 签名身份和本地可信联系人；接收者使用自己的口令保护密钥文件、本地可信发送者公钥和本机环境。0.3.0 新增可选 v2 发送者签名，旧 v1 包仍按未签名模式读取。
 
 图 4 是 KP-ABE，**不是** CP-ABE。发送者不能自由编写任意 AND/OR 访问树，只能按属性字典选择“每维度一个值或不限”的合取；若需要任意布尔发送策略，应改用论文图 5 的 CP-ABE（见 [ADR-0001](adr/0001-fig4-kpabe-adaptation.md) 与实现计划 §3.7）。
 
@@ -157,15 +157,16 @@ A_recipient = AND_d (d=own_value_d OR d=ANY_d)
 ### 6.2 本项目的组合性质
 
 - 混合加密使用随机 GT 消息和 AES-256-GCM，因此文件/清单的完整性、错误密钥和篡改由 AEAD 保障；
-- 解密先验证 ABE、清单、全部分块和原文件摘要，再写输出，失败不产生部分明文；
-- 公开头摘要绑定清单/块，任何公开字段修改导致认证失败；
-- 业务层统一错误提示，避免把“属性值不匹配”作为公共判定预言机信息直接暴露；审计只记录事件类别/包 ID/结果类别。
+- 0.3.0 的 v2 发送者签名使用 RSA-PSS（MGF1+SHA-256，salt 32 字节），签名对象绑定公开头摘要、ABE 密文摘要、schema 内容摘要、包 ID、公开显示名、文件清单及签名者公钥；签名放在 AES-GCM 加密清单内；
+- 解密先验证 ABE、清单认证和 v2 签名/本地信任状态，再验证全部分块与原文件摘要，最终在 staging 完成后 no-clobber 发布；失败不产生最终明文；
+- 公开头摘要绑定清单/块，任何公开字段修改导致认证失败；版本不匹配不降级；
+- 业务层统一错误提示，避免把“属性值不匹配”作为公共判定预言机信息直接暴露；审计只记录事件类别/包 ID/结果类别，不把普通哈希备份清单说成认证；
 
 ### 6.3 不声明/不提供的性质
 
-- 不提供发送者认证或签名；
-- 不提供 ABE 层 CCA 安全；未将额外的非对称认证加入协议；
-- 不提供动态撤销、属性到期或密钥轮换协议；重签发不使旧密钥失效（见 [ADR-0004](adr/0004-no-revocation-or-sender-signature.md)）；
+- 旧 v1 包不提供发送者认证；v2 提供发送者 RSA 签名与本地可信联系人验证，但不提供可信时间戳、证书链/PKI 或发送者身份的现实世界证明；也不把这种应用层签名称为完整协议组合的 IND-CCA 证明；
+- 不提供 ABE 层 CCA 安全；未对 ABE 密文本身添加所选消息安全证明；
+- 不提供动态撤销、属性到期或密钥轮换协议；重签发不使旧密钥失效（见 [ADR-0004](adr/0004-no-revocation-or-sender-signature.md)、[ADR-0005](adr/0005-v2-sender-signature-and-trusted-contacts.md)）；发送者公钥在本地的撤销状态不自动传播给其他接收者；
 - 不提供完整策略隐藏、任意布尔发送策略或跨维度 OR；
 - 不提供在线账号、服务端、云存储或跨设备同步；
 - 不抵抗被攻破的终端、操作系统管理员、侧信道、恶意依赖或被窃取的口令；
@@ -193,10 +194,32 @@ A_recipient = AND_d (d=own_value_d OR d=ANY_d)
 
 - 具体形式化证明与安全参数分析引用 FABESA 论文；本项目测试验证正确性、负例、公开面、篡改失败和性能，不构成密码学证明。
 - 公开头的受限属性名称和分节长度产生少量元数据；文件大小只隐藏到填充桶，残余近似大小和包长度仍可观察。
-- 密钥文件、msk、令牌和口令依赖本机 scrypt 口令保护 + 操作系统权限；没有硬件密钥库/HSM。
+- 接收者密钥与 msk 依赖本机 scrypt 口令保护 + 操作系统权限；发送者签名私钥依赖 PKCS#8 加密 + Windows DPAPI OS 保管库；两者均没有硬件密钥库/HSM。DPAPI 按 Windows 用户/机器工作，不是一个由应用掌控口令的跨平台密钥库。
 - 无动态撤销：需要成员移除时，首版只能重新分发新条件、重签发新密钥，不能保证旧密钥失效。
 - 图 4 适配的“发送者条件”是合取，语义弱于 CP-ABE；任何声称支持任意访问树的行为都不属于本实现。
 
+## 9. 0.3.0 密码学增量
+
+### 9.1 v2 发送者签名
+
+- **算法与身份**：复用 RSA-PSS（MGF1+SHA-256，salt 32 字节）和既有公钥指纹；签名身份就是“当前本地登记/发送者 RSA 密钥”。发布时 `AbeService` 通过本地密钥管理者取得签名身份；若私钥不可用则拒绝签名，不退回未签名发布（低层/CLI 不提供 signer 时仍显式生成 v1）。
+- **签名对象**：由 `package_signature.signature_payload` 规范 JSON 编码，字段包括 `signature_domain="cfv-abe/v2/package-signature"`、算法、版本、suite、params_id、schema 版本与内容摘要、package_id、公开头摘要、ABE 密文摘要（SHA-256）、公开文件清单字段、`signer_key_id` 和 `signer_public_key_pem`。签名值本身不在签名对象内；清单的 `signature.value` 采用 Base64。公开头摘要已绑定公开显示名、分块长度和签名长度。
+- **构造顺序**：先以等长占位签名构造 v2 清单并计算加密清单长度 → 生成公开头并计算头摘要/ABE 密文摘要 → 对规范对象签名并替换占位值 → AES-GCM 加密清单。这避免“清单长度包含签名值、但签名又覆盖清单长度”的循环。
+- **验证**：接收者先按公开头版本选择 v1/v2，v2 必须验证清单版本和嵌入签名（先验证签名者公钥指纹与 key_id 一致），随后检查本地 `trusted_signers(role='sender')` 状态。未知/撤销/过期严格模式分别处理；错误不会降级成 v1。签名者公钥随包携带只用于显示/定位，不自动信任。
+- **限制**：签名不证明签名时间、现实世界身份或私钥未泄露；本地撤销只影响本机后续验证，不会通知其他接收者；不引入 X.509/PKI、透明日志或可信时间戳。
+
+### 9.2 AA 已签名公开参数
+
+- AA 签名身份是独立 RSA 密钥（`aa-signing.*`），与 ABE `msk`/接收者密钥无数学关系。`public-parameters.json` 的签名对象使用 `signature_domain="cfv-abe/public-parameters/v1"`，包含系统 ID、suite、params_id、schema 版本与内容摘要、公钥内容摘要、创建时间、AA 签名者 key_id/公钥和公钥/字典内容；使用相同的 RSA-PSS/SHA-256 组合。
+- 发送者必须先以本地可信 AA 公钥验证清单；清单自带公钥只用于校验签名者字段，不作为信任根。`AbePublicContext.trust_state` 区分 `aa_system`、`aa_signed`、`legacy_unsigned`。
+- 清单是内容认证与来源绑定，不证明 AA 的现实世界身份，也不替代证书/PKI。AA 受信任地签发接收者密钥这一系统级假设仍然存在。
+
+### 9.3 密钥保护与存储事实
+
+- 本地签名私钥使用 `cryptography` 的 PKCS#8 加密；保管口令是每密钥独立的 32 字节随机 secret，由 Windows DPAPI `CryptProtectData` 封装。DPAPI 是操作系统提供的当前用户密钥保管，不是应用自创 KDF/口令协议；非 Windows 开发回退不构成生产边界。
+- `abe.sqlite` 可信公钥/历史/审计、`app.db` 登记签名等只保存公钥、公开元数据和哈希；属性摘要仍是无密钥 SHA-256，不能代替对 AA 数据库泄露的匿名性保护。备份文件清单是完整性校验，不是认证签名。
+- 这些变化不修改图 4 KP-ABE、A2BE、HKDF/AES-GCM 的密码参数和 v1 接收者密钥/密文语义；没有引入新依赖。
+
 ---
 
-**文档结束。** 版本/日期与代码状态见首页；测试结果见 [abe-test-report.md](abe-test-report.md)。
+**文档结束。** 版本/日期与代码状态见首页；测试结果与逐项证据见 [abe-test-report.md](abe-test-report.md) 和 [实施报告](abe-p0-p1a-implementation-report.md)。

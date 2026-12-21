@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .abe.authority import AbeAuthority
 from .abe.service import AbeService
 from .abe.store import AbeStore
+from .abe.errors import ABEStoreError
 from .config import AppPaths
 from .database import Database
 from .keys import KeyManager
@@ -51,7 +52,27 @@ def build_application(paths: AppPaths | None = None) -> Application:
     abe_store = AbeStore(paths.abe_db_path)
     abe_store.initialize()
     abe_authority = AbeAuthority(paths, abe_store)
-    abe_service = AbeService(paths, abe_store, abe_authority)
+    abe_service = AbeService(
+        paths,
+        abe_store,
+        abe_authority,
+        signer_provider=key_manager.get_signer,
+    )
+    # 本机签名密钥是当前用户的本地身份，自动登记为“发送者”可信公钥；
+    # 这不是信任密文包随包携带的公钥，外部发送者仍必须显式导入。若用户
+    # 已撤销该公钥，则保留撤销状态，不在启动时重新信任。
+    try:
+        if abe_store.get_trusted_signer(active_key.key_id, role="sender") is None:
+            abe_store.add_trusted_signer(
+                key_id=active_key.key_id,
+                role="sender",
+                label="本机签名密钥",
+                public_key_pem=active_key.public_key_pem,
+            )
+    except ABEStoreError:
+        # 启动不被可选的本机信任登记阻断；发布时仍会使用签名者身份，
+        # 但本机发送的包在未信任前会按“未知签名者”处理。
+        pass
     abe = AbeApplication(
         paths=paths,
         store=abe_store,

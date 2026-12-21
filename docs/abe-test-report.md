@@ -2,19 +2,21 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 日期 | 2026-12-20 |
-| 适用代码 | `campus-file-verify` 0.2.0（2026-12-20 工作树；Git HEAD `c8baf5e` + 未提交代码；标签待项目负责人完成） |
+| 文档版本 | v1.1（2026-12-21 增补 P0/P1-A 执行结果） |
+| 日期 | 2026-12-20（0.2.0 基线）；2026-12-21（0.3.0 增补） |
+| 适用代码 | `campus-file-verify` 0.3.0（2026-12-21 工作树；审查基线 `a3a0365`，独立分支 `fix/p0-p1a`，未提交/未推送） |
 | 测试环境 | Windows 11 10.0.26200 x64；Python 3.12.3；Tkinter 8.6；SQLite 3；`cryptography==51.0.1`；`mclbn256==1.3.5`；`pytest==9.2.0` |
-| 相关文档 | [测试计划](abe-test-plan.md)、[缺陷清单](abe-defect-list.md)、[验收检查表](abe-acceptance-checklist.md)、[需求追踪矩阵](abe-requirements-traceability.md)、[性能 JSON](abe-performance-results.json) |
+| 相关文档 | [测试计划](abe-test-plan.md)、[缺陷清单](abe-defect-list.md)、[验收检查表](abe-acceptance-checklist.md)、[需求追踪矩阵](abe-requirements-traceability.md)、[性能 JSON](abe-performance-results.json)、[P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md) |
 
-## 1. 结论摘要
+> **0.3.0 阅读说明**：§1～§10 保留 0.2.0 阶段 7–8 的历史执行记录；2026-12-21 的 P0/P1-A 测试、性能、未解决风险和最终结论见 **§11**。当前计数以 §11 为准。
+
+## 1. 0.2.0 结论摘要（历史基线）
 
 - **全量自动化测试 221 项通过**：原有功能 38 项；ABE 专项 181 项（`tests/abe` 175 项 + ABE 界面测试 6 项）；交付/复现测试 2 项。0 失败，0 跳过。
 - **干净环境可复现**：在全新 venv 中按 `requirements.lock` 安装后，`pip check` 通过，全量测试 **221 项通过**。
 - **性能目标全部达到**：图 4 原语、A2BE 适配解密、10 MiB 文件服务层发布/解密和 100 MiB 流式文件峰值内存均低于阶段 7 目标（详见 §5）。
 - **阶段 7 共关闭 5 个缺陷**：requirements 中文编码导致 pip 安装失败、MCL 版本/加载健壮性测试缺口、FR-16 密文包导入导出缺失、ABE 页签内容裁剪、高 DPI 表格长字段显示。详见 §6 和 [缺陷清单](abe-defect-list.md)。
-- **仍未完成的人工/负责人事项**：用户手册独立实测、真实 Windows ACL/共享权限检查、最终 Git 提交/标签、原 SRS DOCX 是否合并、实际课堂演示/录屏（若课程要求），以及原始 SRS NFR-01 的界面点击耗时测量。见 §8 和 [阶段 7–8 用户待办](../阶段7-8_用户待办事项.md)。
+- **0.2.0 仍未完成的人工/负责人事项**：用户手册独立实测、真实 Windows ACL/共享权限检查、最终 Git 提交/标签、原 SRS DOCX 是否合并、实际课堂演示/录屏（若课程要求），以及原始 SRS NFR-01 的界面点击耗时测量。见 §8 和 [阶段 7–8 用户待办](../阶段7-8_用户待办事项.md)。
 
 本报告的测试验证的是实现正确性和业务安全性质；FABESA 图 4 的 IND-CPA/密文匿名性证明来自论文，不由本项目测试重新证明。
 
@@ -163,7 +165,7 @@ pytest -q                          → 221 passed in 33.60s
 
 | 编号/类别 | 说明 | 责任/处理 |
 |---|---|---|
-| OPEN-01 | 用户手册独立实测（非开发人员）尚未执行 | 项目负责人；见用户手册 §9 |
+| OPEN-01 | 用户手册独立实测（非开发人员）尚未执行 | 项目负责人；见用户手册 §10 |
 | OPEN-02 | Windows ACL、共享目录只读/写入权限未在真实多账户环境中自动化验证 | 项目负责人/部署环境；见威胁模型和缺陷清单 |
 | OPEN-03 | Git commit/tag 未生成；报告中的代码基线为工作树 | 项目负责人提交并更新本报告 |
 | OPEN-04 | 原 SRS DOCX 未修改；增补为独立文档，是否合并待定 | 项目负责人/课程要求 |
@@ -197,4 +199,75 @@ pytest -q                          → 221 passed in 33.60s
 
 ---
 
-**报告结束。** 本报告的自动化执行日期为 2026-12-20；原始输出和性能样本可复跑命令复现。
+## 11. 0.3.0/P0/P1-A 执行结果（2026-12-21）
+
+### 11.1 当前结论
+
+- **全量自动化测试 272 项通过**：0 失败，0 跳过。0.2.0 的 221 项基线保留，新增 51 项 P0/P1-A 测试；项目 `.venv` 全量运行 **75.37 秒**。
+- **干净 venv 可复现**：全新 venv 按 `requirements.lock` 安装（依赖无新增），`pip check` 通过，全量测试 **272 项通过（73.91 秒）**。
+- **v2 发送者签名、AA 已签名公开参数、路径/原子提交、私钥 DPAPI 保护、备份/恢复 staging 与事务恢复**均通过自动化验证；原有 v1 包、旧备份、旧公开参数和 app.db 兼容性用例通过。
+- **性能重新测量**：ABE 原语、服务层 10 MiB 发布/解密和 100 MiB 流式内存均低于目标；原文件核对业务层中位数 0.0343 秒。详细 §11.4。
+- **新增测试分布（51 项）**：`test_fileops.py` 7、`test_key_protection.py` 6、`test_keytool.py` 1、UI 新增 9、`tests/abe/test_path_policy.py` 5、`test_backup_hardening.py` 9、`test_transactions.py` 2、`test_signed_public_params.py` 3、`test_signed_distribution.py` 4、`test_package_signature.py` 2、CLI 新增 2、第二遍解密失败注入 1。
+- **本轮仍未完成的人工项**：旧真实数据迁移、真实 Windows ACL/共享权限、独立用户手册实测、NFR-01 界面点击耗时、新截图/PPT、最终 Git 标签/原 SRS DOCX 合并。见 §11.6 和 [0.3.0 用户待办](../0.3.0_用户待办事项.md)。
+
+### 11.2 复现命令
+
+```powershell
+# 项目 venv
+.\.venv\Scripts\python.exe -m pytest -q
+# 干净 venv（项目 Python 为新环境；安装 requirements.lock 后）
+<python> -m venv <新venv>
+<新venv>\Scripts\python.exe -m pip install -r requirements.lock
+<新venv>\Scripts\python.exe -m pip check
+<新venv>\Scripts\python.exe -m pytest -q
+# 性能
+.\.venv\Scripts\python.exe scripts\benchmark_abe.py --iterations 5 --memory-mib 100 --json docs\abe-performance-results.json
+.\.venv\Scripts\python.exe scripts\benchmark_verification.py
+```
+
+### 11.3 新增/修改用例的结果
+
+| 范围 | 测试文件/用例 | 结果 |
+|---|---|---|
+| P0-01 路径 | `tests/abe/test_path_policy.py` 5 项；`test_backup_hardening.py` 已知备份目录项 | 通过（Windows 大小写/符号链接/junction 组合路径验证成功，本机 0 跳过） |
+| P0-02 原子提交/文件锁 | `tests/test_fileops.py` 7 项；原有覆盖拒绝/失败清理回归 | 通过（两进程 no-clobber 与锁互斥） |
+| P0-03 私钥保护 | `tests/test_key_protection.py` 6 项；`tests/test_keytool.py` 1 项 | 通过（DPAPI 保护、状态、迁移/轮换、缺失不轮换、本地备份复制恢复） |
+| P0-04 AA 签名 | `tests/abe/test_signed_public_params.py` 3 项；UI/CLI 信任与导入测试 | 通过 |
+| P0-05 输出/备份/事务 | `test_service_integration.py` 第二遍失败注入 1；`test_backup_hardening.py` 9 项；`test_transactions.py` 2 项 | 通过（篡改、错误口令、复制中断、切换后回滚、v1 数据库迁移）；`test_service_integration.py` 既有用例继续通过 |
+| P0-06 主窗口后台 | `tests/test_ui_smoke.py` 后台登记/核对/安全发送/关闭保护/签名公钥导出 | 通过 |
+| P0-07 状态/审计/历史 | `test_signed_distribution.py`、`test_cli.py`、UI 严格模式/审计警告 | 通过（含包导入/导出失败审计） |
+| FR-20 发送者签名 | `test_signed_distribution.py` 4 项；`test_package_signature.py` 2 项；UI 未信任/签名导入；CLI 签名发布 | 通过（v1/v2 兼容、签名绑定、未知/撤销/严格模式、公开显示名） |
+| FR-21 登记闭环 | `test_signed_distribution.py` 来源登记/历史；UI 安全发送/验证登记/历史；CLI 签名流程 | 通过（自动化；独立手工实测待负责人） |
+| 原有基线 | 0.2.0 的 221 项（其中 UI/版本断言按 0.3.0 新功能更新，但原验证目标保留） | 通过 |
+| 演示脚本端到端冒烟 | `scripts/prepare_abe_demo.py --output <临时目录>` 后检查发送者 `aa_signed`、接收者预置发送者信任、A 领取状态 `trusted`、输出一致、历史/审计保存成功 | 通过（临时目录，未改 `demo-data/`） |
+
+### 11.4 性能重测（2026-12-21）
+
+- 环境：Windows 11 10.0.26200 x64、Python 3.12.3、`cryptography==51.0.1`、`mclbn256==1.3.5`、`pytest==9.2.0`，项目 `.venv`。
+- ABE 5 次中位数：Setup 0.000493 s、KeyGen 0.004613 s、Encrypt 0.002178 s、Decrypt 0.000922 s、A2BE Decrypt 0.001109 s；10 MiB 服务层发布 0.123978 s、解密 0.139804 s；100 MiB 流式文件 Python 堆峰值发布 20.050 MiB、解密 12.101 MiB。全部低于目标。原始 5 个样本见 [abe-performance-results.json](abe-performance-results.json)；0.2.0 基线保留在 [abe-performance-results-0.2.0.json](abe-performance-results-0.2.0.json)。
+- 原登记/核对基线：10 MiB 文件 5 次中位 0.0343 秒（业务服务 verify，不含 Tk 重绘），低于 3 秒目标。原始 SRS NFR-01 的界面点击口径仍未人工测量。
+- 本轮没有新增运行依赖；`requirements.txt`/`requirements.lock` 仅更新版本注释，`pip check` 通过。
+
+### 11.5 缺陷、回归与残余风险
+
+- 本轮新增实现中发现并在交付前修正的问题包括：CLI 未接入签名/信任流程、初始化的公开参数恢复未加写锁、SQLite 快照错误清理、测试中的符号链接权限依赖等；最终无未关闭的自动化代码缺陷。未发现需要回滚 P0/P1-A 的阻断性问题。
+- 已记录在威胁模型/实施报告中的残余风险：读路径未全部与写锁串行、强制终止后的临时文件、备份清单不是抗恶意重算的认证、DPAPI 绑定 Windows 用户/机器、进程内锁定不等于跨重启锁、v1 旧包仍无发送者认证、无全局撤销/时间戳/PKI。
+- 代码审查发现应在 0.2.0 基线上保留的行为（路径归档、原登记/核对、历史验签、丢失 msk 后旧密钥仍可解密）均继续由原测试覆盖。
+- 本轮接口/数据兼容性：`abe.sqlite` 1→2；`AbeService.import_package`/`export_package` 返回结果对象；`PublishResult`/`DecryptResult` 等增加字段；`AbeAuthority.restore_from` 增加可选 `admin_password`；顶层 `KeyManager` 签名密钥静态格式改为加密 PEM+DPAPI。详细说明见 [实施报告](abe-p0-p1a-implementation-report.md) §5。
+
+### 11.6 0.3.0 未完成人工项
+
+1. 现有真实 `data/` 与旧 `demo-data/` 的备份、旧签名密钥迁移和人工验证；本次没有修改这些目录。
+2. 真实 Windows NTFS ACL、共享目录只读/受限写入和不同 Windows 用户隔离。
+3. 非开发人员按用户手册独立实测、NFR-01 界面点击耗时。
+4. 0.3.0 新界面截图、汇报 PPT（负责人明确后续制作）、课堂演示/录屏。
+5. 最终 Git 提交/标签/push、原 SRS DOCX 合并（是否合并由负责人决定）。
+6. P1-B/P2/P3（文件版本、签收、离线凭证、工作台、审计完整性、CP-ABE、在线服务）未实施。
+
+## 12. 结论
+
+0.2.0 阶段 7 的自动化/文档工作已在 §1～§10 记录；0.3.0 的 P0-01～P0-07、FR-20、FR-21 已完成自动化实现和回归（272 项通过，项目 venv 与干净 venv 均通过），P1-B/P2/P3 未进入本轮。完成 §11.6 的迁移、人工验收、截图/PPT 和 Git /SRS 收口后，可由项目负责人将 [验收检查表](abe-acceptance-checklist.md) 更新为最终签字版本。
+
+---
+
+**报告结束。** 本报告 0.2.0 部分执行日期为 2026-12-20，0.3.0 部分执行日期为 2026-12-21；原始性能样本可复跑命令复现。

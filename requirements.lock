@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 依赖锁定清单：Python 3.12.3 / Windows 11 x64（ABE 0.2.0 / 阶段 7–8 复核）
+# 依赖锁定清单：Python 3.12.3 / Windows 11 x64（0.3.0；P0/P1-A 未新增依赖）
 # 与 requirements.txt 配套，用于可复现安装：
 #   .\.venv\Scripts\python.exe -m pip install -r requirements.lock
 cffi==2.1.1

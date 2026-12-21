@@ -138,6 +138,14 @@ class Database:
             ).fetchone()
         return _key_from_row(row) if row is not None else None
 
+    def list_key_records(self) -> list[KeyRecord]:
+        """列出本地密钥记录（含已退役公钥），供密钥状态诊断/备份恢复使用。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM key_records ORDER BY created_at DESC, key_id"
+            ).fetchall()
+        return [_key_from_row(row) for row in rows]
+
     # ----------------------------------------------------------- 登记记录
 
     def add_registration(

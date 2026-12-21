@@ -18,6 +18,10 @@ class FileReadError(AppError):
     """源文件无法读取。"""
 
 
+class KeyProtectionError(AppError):
+    """OS 密钥保管库不可用或私钥文件保护格式错误。"""
+
+
 class SigningError(AppError):
     """私钥不可用或签名生成失败。"""
 

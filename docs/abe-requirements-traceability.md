@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 日期 | 2026-12-20 |
-| 适用代码 | `campus-file-verify` 0.2.0（2026-12-20 工作树；Git 提交/标签待项目负责人完成） |
-| 需求基线 | [需求增补](abe-requirements-addendum.md)、根目录 [FABESA_需求修改说明.md](../../FABESA_需求修改说明.md) |
+| 文档版本 | v1.1（2026-12-21 增补 P0/P1-A） |
+| 日期 | 2026-12-20（0.2.0 基线）；2026-12-21（0.3.0 增补） |
+| 适用代码 | `campus-file-verify` 0.3.0（2026-12-21 工作树；Git 提交/标签待项目负责人完成） |
+| 需求基线 | [需求增补](abe-requirements-addendum.md)、根目录 [FABESA_需求修改说明.md](../../FABESA_需求修改说明.md)、2026-12-21 P0/P1-A 审查修改计划 |
 
-说明：原有 FR-01～FR-07 及对应问卷依据保持不变；当前自动化测试中的原有 38 项全部通过。下表追踪新增需求 FR-08～FR-19、NFR-04～NFR-08。
+说明：原有 FR-01～FR-07 及对应问卷依据保持不变；0.2.0 的 221 项基线全部保留并通过。本表 §1～§2 为 0.2.0 追踪基线（其中 FR-18 的旧测试名已更新为六页签）；§4 增补 0.3.0 的 FR-20、FR-21 与 P0-01～P0-07 证据。
 
 ## 1. 功能需求
 
@@ -23,7 +23,7 @@
 | FR-15 完整性/版本/异常 | `envelope.py`、`hybrid.py`、`service.py`、`authority.py` | `test_hybrid_envelope.py` 篡改/截断/头边界全套；`test_service_integration.py::test_tampered_header_manifest_abe_and_file_chunks_are_rejected`、参数/字典不匹配测试；`test_security_audit.py::test_oversized_section_declaration_and_path_like_names_are_rejected` | 通过 | 需求增补 FR-15；[格式说明](abe-envelope-format.md)；威胁模型 §4.7 |
 | FR-16 分发目录与密文包管理 | `service.py`（发布/扫描/`import_package_file`/`export_package_file`）、`ui/abe_window.py`、CLI | `test_service_integration.py::test_package_import_export_roundtrip_and_no_overwrite`、`test_publish_rejects_missing_distribution_directory`、`test_publish_failure_leaves_no_valid_or_temporary_package`、`test_package_transfer_write_failure_removes_temporary_file`；UI 完整流程中的导出→导入；公开列表跳过损坏文件测试 | 通过 | 需求增补 FR-16；系统设计 §4.6；[缺陷清单](abe-defect-list.md) ABE-D-003/004；用户手册 §3.3 |
 | FR-17 本地审计 | `store.py`、`authority.py`、`service.py`、`ui/abe_window.py`、CLI | `test_keyfiles_authority.py::test_store_audit_contract_and_user_version`；`test_service_authority.py::test_full_authority_service_flow_and_audit`、`test_service_publish_without_system_is_audited`；`test_security_audit.py` 数据库泄漏扫描；UI 只读审计入口代码走查 | 通过 | 需求增补 FR-17；[系统设计](abe-system-design.md) §3.3/§6；[威胁模型](abe-threat-model.md) §4.3 |
-| FR-18 与现有功能集成 | `bootstrap.py`、`ui/main_window.py`、`__main__.py`、`abe_window.py` | 原 38 项测试全部通过；`test_ui_smoke.py::test_main_window_opens_abe_window_with_four_tabs`（关闭后主窗口仍在）；全量回归 | 通过 | 需求增补 FR-18；[系统设计](abe-system-design.md) §8；[测试报告](abe-test-report.md) |
+| FR-18 与现有功能集成 | `bootstrap.py`、`ui/main_window.py`、`__main__.py`、`abe_window.py` | 原 38 项测试全部通过；`test_ui_smoke.py::test_main_window_opens_abe_window_with_six_tabs`（关闭后主窗口仍在）；全量回归 | 通过 | 需求增补 FR-18；[系统设计](abe-system-design.md) §8；[测试报告](abe-test-report.md) |
 | FR-19 备份恢复 | `authority.py`、`store.py`、`ui/abe_window.py` | `test_keyfiles_authority.py::test_backup_and_restore_into_fresh_data_dir`、`test_backup_rejects_overlap_and_nonempty_destination`、`test_restore_rejects_incomplete_backup`；`test_service_authority.py::test_backup_restore_then_decrypt_original_package`（恢复后解密并继续签发）、`test_lost_msk_prevents_issuance_but_existing_key_still_decrypts` | 通过 | 需求增补 FR-19；系统设计 §4.5；用户手册 §5 |
 
 ## 2. 非功能需求
@@ -38,4 +38,18 @@
 
 ## 3. 测试计划编号对照
 
-实现计划中的 UT/IT/ST 编号映射见 [abe-test-plan.md](abe-test-plan.md) §5；最终执行结果与验收矩阵见 [abe-test-report.md](abe-test-report.md)；最终人工/提交项见 [abe-acceptance-checklist.md](abe-acceptance-checklist.md) 和 [阶段 7–8 用户待办](../阶段7-8_用户待办事项.md)。
+实现计划中的 UT/IT/ST 编号映射见 [abe-test-plan.md](abe-test-plan.md) §5；最终执行结果与验收矩阵见 [abe-test-report.md](abe-test-report.md)；最终人工/提交项见 [abe-acceptance-checklist.md](abe-acceptance-checklist.md)、[阶段 7–8 用户待办](../阶段7-8_用户待办事项.md) 和 [0.3.0 用户待办](../0.3.0_用户待办事项.md)。
+
+## 4. 0.3.0 增补追踪（FR-20、FR-21、P0）
+
+| 编号 | 实现/证据 | 结果 | 文档位置 |
+|---|---|---|---|
+| FR-20 发送者签名与可信联系人 | `package_signature.py`、`service.py`、`hybrid.py`、`envelope.py`、`store.py`、`schema.py`、`abe_window.py`、`cli.py`；`test_signed_distribution.py`、`test_package_signature.py`、`test_ui_smoke.py` 的签名导入/未信任确认/严格模式测试、`test_cli.py::test_cli_signed_publish_trust_sender_and_decrypt` | 通过（自动化） | 需求增补 §8；[ADR-0005](adr/0005-v2-sender-signature-and-trusted-contacts.md)；[格式说明](abe-envelope-format.md)；[实施报告](abe-p0-p1a-implementation-report.md) |
+| FR-21 登记/发布/领取/登记闭环与本地历史 | `ui/main_window.py`、`ui/abe_window.py`、`services.py`、`service.py`、`store.py`；`test_signed_distribution.py`（来源登记引用/历史）、`test_ui_smoke.py`（安全发送、解密后登记、历史树、主窗口刷新）、`test_cli.py`（签名发布与公开显示名） | 通过（自动化）；手工界面实测待负责人 | 需求增补 §8；[用户手册](abe-user-guide.md)；[实施报告](abe-p0-p1a-implementation-report.md) |
+| P0-01 分发路径隔离 | `path_safety.py`、`abe/directories.py`、`authority.py`、`backup.py`；`test_path_policy.py`、`test_backup_hardening.py` | 通过；符号链接因当前用户权限跳过时改用 junction 验证，0.3.0 本机 0 跳过；真实 ACL 待人工 | 实施报告；[ADR-0008](adr/0008-p0-integrity-and-path-hardening.md) |
+| P0-02 原子 no-clobber | `fileops.py`、各处调用；`tests/test_fileops.py`（同进程/两进程/故障清理/文件锁）及原有覆盖拒绝测试 | 通过 | 实施报告；ADR-0008 |
+| P0-03 私钥保护/迁移/轮换 | `vault.py`、`keys.py`、`keytool.py`；`tests/test_key_protection.py`、`tests/test_keytool.py` | 通过；真实 Windows ACL/跨用户备份限制待人工 | 实施报告；[ADR-0006](adr/0006-os-vault-signing-key-protection.md) |
+| P0-04 已签名公开参数 | `aa_signing.py`、`public_params.py`、`authority.py`、`trust.py`、`abe_window.py`、`cli.py`；`test_signed_public_params.py`、UI/CLI 测试 | 通过 | 实施报告；[ADR-0007](adr/0007-aa-signed-public-parameters.md) |
+| P0-05 事务性输出/备份/恢复 | `fileops.py`、`authority.py`、`backup.py`、`transactions.py`；`tests/abe/test_backup_hardening.py`、`test_transactions.py`、`test_service_integration.py` 第二遍失败注入 | 通过；强制终止/跨进程读取中间态等残余风险见报告 | 实施报告；ADR-0008 |
+| P0-06 主窗口后台与关闭保护 | `ui/main_window.py`、`tests/test_ui_smoke.py` 后台登记/核对/安全发送/关闭测试 | 通过（自动化）；真实大文件响应待负责人实测 | 实施报告；[测试计划](abe-test-plan.md) |
+| P0-07 状态/审计诚实与导入导出日志 | `store.py`、`service.py`、`authority.py`、`abe_window.py`、`cli.py`；`test_signed_distribution.py` 审计失败/历史测试、UI 状态和审计警告测试 | 通过（自动化）；界面措辞和截图需负责人复核 | 实施报告；[威胁模型](abe-threat-model.md) |

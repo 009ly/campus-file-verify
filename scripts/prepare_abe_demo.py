@@ -3,8 +3,11 @@
 默认生成到项目根目录的 ``demo-data/``。该目录包含：
 - AA 数据目录、发送者模式数据目录、接收者数据目录；
 - 公开参数 ``public/pk.json``、``schema.json``；
+- 用于新信任流程的 ``public/aa-signing.pub.pem``、``public-parameters.json``
+  和演示发送者公钥 ``public/sender-signing.pub.pem``；
 - 3 个接收者密钥文件 ``keys/A.cfvakey`` 等；
-- 同一文件的 3 个不同条件密文包 ``distribution/*.cfvabe``；
+- 同一文件的 3 个不同条件 v2 签名密文包 ``distribution/*.cfvabe``；
+- 已预置演示发送者公钥为可信联系人的接收者目录；
 - 一份演示说明 README。
 
 目标目录非空时拒绝执行，不删除已有文件。
@@ -103,7 +106,10 @@ def _readme(target: Path) -> str:
         f"  - B：`{KEY_PASSWORDS['B']}`",
         f"  - C：`{KEY_PASSWORDS['C']}`",
         f"- 接收者密钥文件：`{root}\\keys\\A.cfvakey`、`B.cfvakey`、`C.cfvakey`",
-        f"- 公开参数：`{root}\\public\\pk.json`、`schema.json`",
+        f"- 旧版兼容公开参数：`{root}\\public\\pk.json`、`schema.json`",
+        f"- AA 验签公钥：`{root}\\public\\aa-signing.pub.pem`",
+        f"- AA 签名公开参数清单：`{root}\\public\\public-parameters.json`",
+        f"- 演示发送者签名公钥：`{root}\\public\\sender-signing.pub.pem`",
         "",
         "## 接收者属性",
         "",
@@ -127,13 +133,15 @@ def _readme(target: Path) -> str:
         "| `02020202020202020202020202020202` | 学校=JNU∧学院=计算机学院∧培养阶段=研究生∧专业=密码学 | 可解密 | 失败 | 失败 |",
         "| `03030303030303030303030303030303` | 学校=JNU∧学院=网络空间安全学院；其余不限 | 失败 | 失败 | 失败 |",
         "",
-        "界面列表中只会看到公开文件名、受限属性名称和包标识。",
+        "三个密文包为 v2 发送者签名包。列表中显示公开文件名、签名格式（v2 带签名或 v1 未签名）、受限属性名称和包标识；签名者身份、签名值以及（自定义公开显示名时的）原文件名只在加密清单中，需使用接收者密钥解密后才可见。",
+        "",
+        "接收者目录已预置演示发送者公钥为可信；发送者目录已预置 AA 验签公钥并导入了 AA 签名公开参数清单。请勿将演示信任配置或公开口令用于真实数据。",
         "",
         "## 角色目录",
         "",
-        f"- `{root}\\aa`：属性权威数据目录，含演示 msk、已签发密钥记录、RSA 本地签名密钥和演示登记记录。",
-        f"- `{root}\\sender`：仅公开参数（无 msk），用于演示发送者模式。",
-        f"- `{root}\\receiver`：没有 ABE 系统/公开参数的接收者数据目录；导入 `keys` 中的密钥即可领取。",
+        f"- `{root}\\aa`：属性权威数据目录，含演示 msk、已签发密钥记录、RSA 本地签名密钥、演示登记记录和独立 AA 签名密钥。",
+        f"- `{root}\\sender`：仅签名公开参数（无 msk），已信任演示 AA 并导入签名清单，用于演示发送者模式。",
+        f"- `{root}\\receiver`：没有 ABE 系统/公开参数的接收者数据目录；已信任演示发送者公钥，导入 `keys` 中的密钥即可领取并验证发送者签名。",
         "",
         "详细演示步骤见 `../docs/abe-demo-script.md`（默认输出路径时）；用户手册见 `../docs/abe-user-guide.md`。",
         "",
@@ -198,6 +206,15 @@ def main(argv: list[str] | None = None) -> int:
 
     aa_app.abe.authority.export_public_key(public_dir / "pk.json")
     aa_app.abe.authority.export_schema(public_dir / "schema.json")
+    aa_app.abe.authority.export_aa_signing_public_key(
+        public_dir / "aa-signing.pub.pem"
+    )
+    aa_app.abe.authority.export_signed_public_parameters(
+        public_dir / "public-parameters.json"
+    )
+    aa_app.key_manager.export_active_public_key(
+        public_dir / "sender-signing.pub.pem"
+    )
 
     context = aa_app.abe.service.public_context()
     for package_index, (prefix, condition) in enumerate(
@@ -216,12 +233,21 @@ def main(argv: list[str] | None = None) -> int:
 
     sender_paths = AppPaths(target / "sender", distribution_dir=distribution)
     sender_app = build_application(sender_paths)
-    sender_app.abe.authority.import_public_parameters(
-        public_dir / "pk.json",
-        public_dir / "schema.json",
+    sender_app.abe.service.import_trusted_public_key(
+        public_dir / "aa-signing.pub.pem",
+        role="aa",
+        label="演示 AA",
+    )
+    sender_app.abe.authority.import_signed_public_parameters(
+        public_dir / "public-parameters.json"
     )
     receiver_paths = AppPaths(target / "receiver", distribution_dir=distribution)
-    build_application(receiver_paths)
+    receiver_app = build_application(receiver_paths)
+    receiver_app.abe.service.import_trusted_public_key(
+        public_dir / "sender-signing.pub.pem",
+        role="sender",
+        label="演示发送者",
+    )
 
     (target / "README.md").write_text(_readme(target), encoding="utf-8")
     print(f"演示数据已生成：{target}")

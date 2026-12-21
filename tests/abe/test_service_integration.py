@@ -430,10 +430,12 @@ def test_package_transfer_write_failure_removes_temporary_file(
     export_dir.mkdir()
     target = export_dir / "exported.cfvabe"
 
-    def deny_replace(*args, **kwargs):
+    def deny_commit(*args, **kwargs):
         raise PermissionError("simulated permission denied")
 
-    monkeypatch.setattr(service.os, "replace", deny_replace)
+    from campus_file_verify import fileops
+
+    monkeypatch.setattr(fileops, "_commit_temporary", deny_commit)
     with pytest.raises(ABEFileError):
         service.export_package_file(produced.package_path, target)
     assert not target.exists()
@@ -527,6 +529,49 @@ def test_decrypt_rejects_existing_output_without_overwriting(tmp_path, rng_facto
     with pytest.raises(ABEFileError):
         service.decrypt_package(result.package_path, recipients["A"], out)
     assert out.read_bytes() == b"keep me"
+
+
+def test_second_pass_write_failure_leaves_no_final_or_temp_output(
+    tmp_path, rng_factory, monkeypatch
+) -> None:
+    schema, pk, _msk, recipients = _setup(rng_factory)
+    source = _source(tmp_path)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    result = _publish(
+        schema=schema,
+        pk=pk,
+        source=source,
+        condition=CONDITION_GRADUATE,
+        distribution_dir=dist,
+        package_id=b"\x23" * 16,
+        rng_factory=rng_factory,
+    )
+    out = _output_path(tmp_path, "second-pass-failure.bin")
+
+    def fail_second_pass(
+        stream,
+        file_key,
+        package_id,
+        header_digest,
+        plan,
+        expected_sha256,
+        output,
+        *,
+        progress=None,
+    ):
+        output.write(b"partial plaintext before failure")
+        raise ABEHybridError("模拟第二遍写出失败")
+
+    monkeypatch.setattr(
+        service.hybrid,
+        "decrypt_file_chunks_to_stream",
+        fail_second_pass,
+    )
+    with pytest.raises(ABEDecryptError):
+        service.decrypt_package(result.package_path, recipients["A"], out)
+    assert not out.exists()
+    assert not [item for item in out.parent.iterdir() if item.suffix == ".tmp"]
 
 
 def test_parameter_mismatch_reports_specific_safe_error(tmp_path, rng_factory) -> None:

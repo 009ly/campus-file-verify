@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import queue as queue_module
+import threading
 import traceback
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any, Callable
 
 from .. import APP_NAME
 from ..bootstrap import Application, build_application
 from ..config import AppPaths
 from ..errors import AppError
+from ..keys import SigningKeyState
 from ..models import Registration, VerificationOutcome
 from . import theme
 from .dialogs import HistoryDialog, RegistrationDetailDialog
@@ -28,6 +32,11 @@ class MainWindow:
         self._pending_path: Path | None = None
         self._registrations: dict[str, Registration] = {}
         self._abe_window = None
+        self.send_button = None
+        self._busy = False
+        self._progress_queue: queue_module.Queue | None = None
+        self._operation_on_success: Callable[[Any], None] | None = None
+        self._operation_on_error: Callable[[Exception], None] | None = None
 
         self.path_var = tk.StringVar(value=FILE_PLACEHOLDER)
         self.selection_var = tk.StringVar(value="未选择登记记录")
@@ -41,6 +50,7 @@ class MainWindow:
         root.geometry("1180x760")
         root.minsize(1000, 660)
         root.configure(bg=theme.BG)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.grid_rowconfigure(1, weight=1)
         root.grid_columnconfigure(0, weight=1)
 
@@ -122,6 +132,22 @@ class MainWindow:
             font=(self.family, 9, "bold"),
         )
         self.abe_button.pack(anchor="e", pady=(8, 0))
+        self.export_public_key_button = tk.Button(
+            right,
+            text="导出签名公钥…",
+            command=self._export_signing_public_key,
+            bg="#24476f",
+            fg="#dce8f6",
+            activebackground="#315888",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=(self.family, 8),
+        )
+        self.export_public_key_button.pack(anchor="e", pady=(6, 0))
 
     def _build_registration_area(self, body: ttk.Frame) -> None:
         card = ttk.LabelFrame(body, text=" 登记定稿并签名 ", padding=(14, 10))
@@ -248,15 +274,28 @@ class MainWindow:
         self.detail_button.grid(
             row=2, column=1, sticky="ew", padx=(4, 0), pady=(8, 0)
         )
+        self.send_button = ttk.Button(
+            card,
+            text="安全发送…",
+            command=self._verify_and_send_selected,
+        )
+        self.send_button.grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(8, 0),
+        )
 
         self.action_hint = ttk.Label(
             card,
-            text="核对会按登记路径重新读取当前文件；每次核对都会追加一条记录。",
+            text="核对会按登记路径重新读取当前文件；每次核对都会追加一条记录。"
+            "“安全发送”会先核对当前文件摘要，再带入 ABE 加密发布。",
             style="Muted.Card.TLabel",
             wraplength=360,
             justify="left",
         )
-        self.action_hint.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.action_hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
         card.bind(
             "<Configure>",
             lambda event: self._update_wraplength(event, self.selection_label, self.action_hint),
@@ -400,6 +439,15 @@ class MainWindow:
         elif not self.tree.selection():
             self.selection_var.set("未选择登记记录")
             self._reset_results()
+        self._update_selection_actions()
+
+    def _update_selection_actions(self) -> None:
+        if self.send_button is None:
+            return
+        if self._busy or self._selected_registration() is None:
+            self.send_button.state(["disabled"])
+        else:
+            self.send_button.state(["!disabled"])
 
     def _selected_registration(self) -> Registration | None:
         selection = self.tree.selection()
@@ -414,6 +462,7 @@ class MainWindow:
         else:
             self.selection_var.set(f"已选择登记编号 {record.id} · {record.file_name}")
         self._reset_results()
+        self._update_selection_actions()
 
     # --------------------------------------------------------------- 登记流程
 
@@ -441,32 +490,39 @@ class MainWindow:
             return
 
         pending = self._pending_path
-        self._set_busy(True)
-        try:
-            record = self.app.registration_service.register_file(pending)
-        except AppError as exc:
-            messagebox.showerror("登记失败", str(exc), parent=self.root)
-            return
-        except Exception as exc:
-            self._show_unexpected("登记", exc)
-            return
-        finally:
-            self._set_busy(False)
 
-        self._pending_path = None
-        self.path_var.set(FILE_PLACEHOLDER)
-        self.register_button.state(["disabled"])
-        self._load_registrations(select_id=record.id)
-        self._update_status(
-            f"登记成功：登记编号 {record.id}，文件“{record.file_name}”。"
-        )
-        messagebox.showinfo(
-            "登记成功",
-            "文件已登记并生成数字签名。\n\n"
-            f"登记编号：{record.id}\n"
-            f"文件：{record.file_name}\n"
-            f"SHA-256：{record.digest}",
-            parent=self.root,
+        def task() -> Registration:
+            return self.app.registration_service.register_file(pending)
+
+        def on_error(exc: Exception) -> None:
+            self._update_status("登记失败，文件未被修改。")
+            if isinstance(exc, (AppError, OSError)):
+                messagebox.showerror("登记失败", str(exc), parent=self.root)
+            else:
+                self._show_unexpected("登记", exc)
+
+        def on_success(record: Registration) -> None:
+            self._pending_path = None
+            self.path_var.set(FILE_PLACEHOLDER)
+            self.register_button.state(["disabled"])
+            self._load_registrations(select_id=record.id)
+            self._update_status(
+                f"登记成功：登记编号 {record.id}，文件“{record.file_name}”。"
+            )
+            messagebox.showinfo(
+                "登记成功",
+                "文件已登记并生成数字签名。\n\n"
+                f"登记编号：{record.id}\n"
+                f"文件：{record.file_name}\n"
+                f"SHA-256：{record.digest}",
+                parent=self.root,
+            )
+
+        self._run_background(
+            "正在计算摘要并登记签名，请稍候…",
+            task,
+            on_success=on_success,
+            on_error=on_error,
         )
 
     # --------------------------------------------------------------- 核对流程
@@ -481,33 +537,41 @@ class MainWindow:
             )
             return
 
-        self._set_busy(True)
-        try:
-            outcome = self.app.verification_service.verify(record.id)
-        except AppError as exc:
-            messagebox.showerror("核对失败", str(exc), parent=self.root)
-            return
-        except Exception as exc:
-            self._show_unexpected("核对", exc)
-            return
-        finally:
-            self._set_busy(False)
+        record_id = record.id
 
-        self._display_outcome(outcome)
-        status = (
-            f"核对完成：登记编号 {record.id}，内容校验为“{outcome.content_result}”，"
-            f"签名验证为“{outcome.signature_result}”。"
-        )
-        if not outcome.log_saved:
-            status += " 本次记录未保存。"
-        self._update_status(status)
+        def task() -> VerificationOutcome:
+            return self.app.verification_service.verify(record_id)
 
-        if not outcome.log_saved:
-            messagebox.showwarning(
-                "核对记录未保存",
-                outcome.log_error or "本次记录未保存。",
-                parent=self.root,
+        def on_error(exc: Exception) -> None:
+            self._update_status("核对失败，未生成核对结果。")
+            if isinstance(exc, (AppError, OSError)):
+                messagebox.showerror("核对失败", str(exc), parent=self.root)
+            else:
+                self._show_unexpected("核对", exc)
+
+        def on_success(outcome: VerificationOutcome) -> None:
+            self._display_outcome(outcome)
+            status = (
+                f"核对完成：登记编号 {record_id}，内容校验为“{outcome.content_result}”，"
+                f"签名验证为“{outcome.signature_result}”。"
             )
+            if not outcome.log_saved:
+                status += " 本次记录未保存。"
+            self._update_status(status)
+
+            if not outcome.log_saved:
+                messagebox.showwarning(
+                    "核对记录未保存",
+                    outcome.log_error or "本次记录未保存。",
+                    parent=self.root,
+                )
+
+        self._run_background(
+            "正在读取文件并核对内容与签名，请稍候…",
+            task,
+            on_success=on_success,
+            on_error=on_error,
+        )
 
     def _display_outcome(self, outcome: VerificationOutcome) -> None:
         self._style_result_tile(self.content_tile, outcome.content_result)
@@ -566,6 +630,60 @@ class MainWindow:
         self.message_label.configure(fg=theme.INK)
         self.meta_var.set("")
 
+    def _verify_and_send_selected(self) -> None:
+        record = self._selected_registration()
+        if record is None:
+            messagebox.showinfo(
+                "尚未选择登记记录",
+                "请先在上方登记列表中选择一条登记记录。",
+                parent=self.root,
+            )
+            return
+        record_id = record.id
+        source_path = Path(record.file_path)
+
+        def task() -> VerificationOutcome:
+            return self.app.verification_service.verify(record_id)
+
+        def on_error(exc: Exception) -> None:
+            self._update_status("安全发送前核对失败，未打开 ABE 发布。")
+            if isinstance(exc, (AppError, OSError)):
+                messagebox.showerror("安全发送核对失败", str(exc), parent=self.root)
+            else:
+                self._show_unexpected("安全发送前核对", exc)
+
+        def on_success(outcome: VerificationOutcome) -> None:
+            if (
+                outcome.content_result != "一致"
+                or outcome.signature_result != "通过"
+            ):
+                self._display_outcome(outcome)
+                self._update_status(
+                    "安全发送已阻止：当前文件与登记摘要不一致或签名验证未通过。"
+                )
+                messagebox.showwarning(
+                    "不能安全发送",
+                    "当前文件未通过内容校验或数字签名验证，已阻止进入 ABE "
+                    "加密发布流程。请先确认文件仍是登记定稿。",
+                    parent=self.root,
+                )
+                return
+            self._display_outcome(outcome)
+            self._update_status(
+                f"登记编号 {record_id} 当前摘要与签名校验通过，正在打开 ABE 安全发送。"
+            )
+            self._open_abe(
+                prefill_source=source_path,
+                source_registration_id=record_id,
+            )
+
+        self._run_background(
+            "正在核对当前文件摘要与签名，准备安全发送…",
+            task,
+            on_success=on_success,
+            on_error=on_error,
+        )
+
     # --------------------------------------------------------------- 详情与历史
 
     def _open_history(self) -> None:
@@ -596,34 +714,219 @@ class MainWindow:
         except Exception as exc:
             self._show_unexpected("打开登记详情", exc)
 
-    def _open_abe(self) -> None:
+    def _export_signing_public_key(self) -> None:
+        key_id = self.app.active_key.key_id
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="导出本机发送者、登记签名公钥",
+            initialfile=f"signing-{key_id}.pub.pem",
+            defaultextension=".pem",
+            filetypes=[("RSA 公钥 PEM", "*.pem"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "确认替换导出文件",
+            "目标文件已存在。是否替换该导出文件？",
+            parent=self.root,
+        ):
+            return
+        try:
+            self.app.key_manager.export_active_public_key(
+                target,
+                overwrite=overwrite,
+            )
+        except FileExistsError:
+            messagebox.showwarning(
+                "文件已存在",
+                "为避免覆盖，请选择新的导出路径。",
+                parent=self.root,
+            )
+            return
+        except (AppError, OSError) as exc:
+            messagebox.showerror("导出签名公钥失败", str(exc), parent=self.root)
+            return
+        self._update_status("本机签名公钥已导出，请通过独立可信渠道交付并核对指纹。")
+        messagebox.showinfo(
+            "导出完成",
+            "本机签名公钥已导出。\n\n"
+            f"公钥指纹：{key_id}\n"
+            f"输出文件：{target}\n\n"
+            "该公钥用于其他数据目录登记为“可信发送者公钥”；"
+            "导入前请通过独立可信渠道核对上述指纹。请勿导出私钥或口令。",
+            parent=self.root,
+        )
+
+    def _open_abe(
+        self,
+        *,
+        prefill_source: Path | None = None,
+        source_registration_id: int | None = None,
+    ) -> None:
         from .abe_window import AbeWindow
 
         if self._abe_window is not None:
             try:
                 if self._abe_window.top.winfo_exists():
+                    if prefill_source is not None:
+                        self._abe_window._set_sender_prefill(
+                            prefill_source,
+                            source_registration_id,
+                        )
+                        self._abe_window.notebook.select(1)
                     self._abe_window.top.deiconify()
                     self._abe_window.top.lift()
                     self._abe_window.top.focus_force()
                     return
             except tk.TclError:
                 pass
-        self._abe_window = AbeWindow(self.root, self.app.abe)
+        self._abe_window = AbeWindow(
+            self.root,
+            self.app.abe,
+            register_receipt=self.app.registration_service.register_file,
+            verify_registration=self.app.verification_service.verify,
+            on_registration_created=self._on_abe_registration_created,
+            prefill_source=prefill_source,
+            source_registration_id=source_registration_id,
+        )
         self._abe_window.top.bind("<Destroy>", self._on_abe_destroyed, add="+")
+
+    def _on_abe_registration_created(self, record: Registration) -> None:
+        self._load_registrations(select_id=record.id)
+        self._update_status(
+            f"ABE 收件文件已登记：登记编号 {record.id}，文件“{record.file_name}”。"
+        )
 
     def _on_abe_destroyed(self, event: tk.Event) -> None:
         window = self._abe_window
         if window is not None and event.widget is window.top:
             self._abe_window = None
 
+    def _on_close(self) -> None:
+        """后台任务未结束时拒绝关闭，避免退出后继续写入或更新已销毁控件。"""
+        if self._abe_window is not None:
+            try:
+                if self._abe_window._busy:
+                    messagebox.showinfo(
+                        "操作进行中",
+                        "ABE 窗口仍有后台操作（加密、解密、备份或校验）正在执行。"
+                        "请等待完成后关闭窗口。",
+                        parent=self.root,
+                    )
+                    return
+            except tk.TclError:
+                pass
+        if self._busy:
+            messagebox.showinfo(
+                "操作进行中",
+                "主窗口仍有登记或核对操作正在执行。请等待完成后关闭窗口，"
+                "避免留下未完成的本地记录。",
+                parent=self.root,
+            )
+            return
+        self.root.destroy()
+
     # --------------------------------------------------------------- 辅助方法
 
     def _update_key_text(self) -> None:
         key_id = self.app.active_key.key_id
-        self.key_label.configure(text=f"当前签名公钥：{key_id[:16]}…")
+        state = self.app.key_manager.signing_key_state()
+        if state == SigningKeyState.READY:
+            text = f"当前签名公钥：{key_id[:16]}…"
+        elif state == SigningKeyState.LEGACY_UNENCRYPTED:
+            text = "签名私钥：旧版未加密，需显式迁移后签名"
+        elif state == SigningKeyState.MISSING:
+            text = "签名私钥缺失（核对仍可用），请恢复备份或显式轮换"
+        elif state == SigningKeyState.LOCKED:
+            text = "签名私钥已锁定"
+        elif state == SigningKeyState.VAULT_UNAVAILABLE:
+            text = "OS 密钥保管库不可用（核对仍可用）"
+        elif state == SigningKeyState.CORRUPT:
+            text = "签名私钥状态异常（核对仍可用）"
+        else:
+            text = "签名密钥尚未初始化"
+        self.key_label.configure(text=text)
 
     def _update_status(self, message: str) -> None:
         self.status_var.set(f"{message}    数据目录：{self.app.paths.data_dir}")
+
+    def _run_background(
+        self,
+        label: str,
+        task: Callable[[], Any],
+        *,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        """在后台线程执行耗时操作，结果只通过主线程的 after 队列回调。"""
+        if self._busy:
+            messagebox.showinfo(
+                "操作进行中",
+                "请等待当前操作完成后再进行下一步操作。",
+                parent=self.root,
+            )
+            return
+        self._busy = True
+        self._set_busy(True)
+        self._update_status(label)
+        queue: queue_module.Queue = queue_module.Queue()
+
+        def runner() -> None:
+            try:
+                result = task()
+            except Exception as exc:  # noqa: BLE001 - 异常完整交回主线程
+                queue.put(("error", exc))
+            else:
+                queue.put(("success", result))
+
+        self._progress_queue = queue
+        self._operation_on_success = on_success
+        self._operation_on_error = on_error
+        threading.Thread(
+            target=runner,
+            name="cfv-main-worker",
+            daemon=True,
+        ).start()
+        self.root.after(50, self._poll_background)
+
+    def _poll_background(self) -> None:
+        if not self._busy or self._progress_queue is None:
+            return
+        queue = self._progress_queue
+        try:
+            kind, payload = queue.get_nowait()
+        except queue_module.Empty:
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(50, self._poll_background)
+            except tk.TclError:
+                pass
+            return
+        on_success = self._operation_on_success
+        on_error = self._operation_on_error
+        self._finish_background()
+        if kind == "success" and on_success is not None:
+            try:
+                on_success(payload)
+            except Exception as exc:  # noqa: BLE001
+                self._show_unexpected("更新界面", exc)
+        elif kind == "error" and on_error is not None:
+            try:
+                on_error(payload)
+            except Exception as exc:  # noqa: BLE001
+                self._show_unexpected("显示错误", exc)
+
+    def _finish_background(self) -> None:
+        self._busy = False
+        self._progress_queue = None
+        self._operation_on_success = None
+        self._operation_on_error = None
+        try:
+            self._set_busy(False)
+        except tk.TclError:
+            pass
 
     def _set_busy(self, busy: bool) -> None:
         self.root.configure(cursor="watch" if busy else "")
@@ -634,8 +937,11 @@ class MainWindow:
                 self.verify_button,
                 self.history_button,
                 self.detail_button,
+                self.send_button,
             ):
                 button.state(["disabled"])
+            self.abe_button.configure(state="disabled")
+            self.export_public_key_button.configure(state="disabled")
         else:
             self.select_button.state(["!disabled"])
             if self._pending_path is None:
@@ -644,7 +950,13 @@ class MainWindow:
                 self.register_button.state(["!disabled"])
             for button in (self.verify_button, self.history_button, self.detail_button):
                 button.state(["!disabled"])
-        self.root.update_idletasks()
+            self.abe_button.configure(state="normal")
+            self.export_public_key_button.configure(state="normal")
+            self._update_selection_actions()
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
 
     def _show_unexpected(self, action: str, exc: Exception) -> None:
         traceback.print_exc()

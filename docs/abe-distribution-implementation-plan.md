@@ -6,6 +6,7 @@
 | 日期 | 2026-12-20（初稿 2026-12-17；阶段 0–2、阶段 3–6、阶段 7–8 实施后更新） |
 | 状态 | 阶段 0–8 的代码、自动化测试和文档已完成；用户手册独立实测、真实 ACL 检查、Git 提交/标签、课堂演示/录屏由项目负责人完成 |
 | 适用工程 | `campus-file-verify` |
+| 0.3.0 增补 | 2026-12-21 在 P0/P1-A 审查后增加 FR-20/FR-21（v2 发送者签名/可信联系人、登记/发布/领取闭环）以及路径隔离、原子无覆盖、签名私钥保护、事务性备份/恢复、主窗口后台等；见 [P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md)。本计划 §0～§11 保留 0.2.0 阶段 0–8 基线，其中“无发送者认证”等旧约束仅对旧 v1 包继续成立 |
 | 功能定位 | 在现有本地文件核对工具上增加“一方加密发布、多人按属性解密领取”的安全分发子系统 |
 | 主要参考 | FABESA: Fast (and Anonymous) Attribute-Based Encryption under Standard Assumptions，CCS 2024，Fig. 4 KP-ABE 与 §3.3 partially hidden structure |
 | 参考实现 | 论文作者公开实现（Charm 0.50 / Python 3.9.16 / Ubuntu 22.04，BN254） |
@@ -789,7 +790,7 @@ H 的输入: 域分隔前缀 + 长度前缀编码后的属性字符串
 | 3. 发送条件适配 | 接收者 `AND_d(d=own OR d=ANY)` 策略、属性集合 S 与 ANY 规则、公开受限名称、解密分支选择；发送条件每维度具体值/不限；A/B/C 矩阵和缺属性用例 | `campus_file_verify/abe/adaptation.py`、`schema.py`、`tests/abe/test_adaptation.py` |
 | 4. 混合加密与密文包 | 128-bit 包 ID、随机 GT 消息、HKDF-SHA256 文件/清单密钥、AES-256-GCM 清单与 4 MiB 分块、填充桶、头部摘要/块索引 AAD、明文头白名单、原子发布；最小 CLI；格式说明 | `hybrid.py`、`envelope.py`、`cli.py`、`docs/abe-envelope-format.md`、`tests/abe/test_hybrid_envelope.py`、`test_service_integration.py`、`test_cli.py` |
 | 5. 密钥管理与 AA | 公钥/msk/接收者密钥文件（scrypt+AES-GCM）、AA 初始化、签发与重签发、`abe.sqlite`、审计、备份/恢复、公开参数独立发送者模式的手工导入/导出 | `keyfiles.py`、`store.py`、`authority.py`、`tests/abe/test_keyfiles_authority.py`、`test_service_authority.py` |
-| 6. 业务服务与交互 | `AbeService` 发布/列表/解密及失败审计；主窗口“ABE 安全分发”按钮；四页签 ABE 窗口、后台线程/队列/进度、统一错误提示、只读审计查看、公开参数导入、只显示公开列表字段；CLI 支持 AA、公开参数和发送者模式 | `campus_file_verify/abe/service.py`、`ui/abe_window.py`、`ui/main_window.py`、`bootstrap.py`、`__main__.py`、`tests/test_ui_smoke.py` |
+| 6. 业务服务与交互 | `AbeService` 发布/列表/解密及失败审计；主窗口“ABE 安全分发”按钮；ABE 窗口（0.2.0 四页签，0.3.0 六页签）、后台线程/队列/进度、统一错误提示、只读审计查看、公开参数导入、只显示公开列表字段；CLI 支持 AA、公开参数和发送者模式 | `campus_file_verify/abe/service.py`、`ui/abe_window.py`、`ui/main_window.py`、`bootstrap.py`、`__main__.py`、`tests/test_ui_smoke.py` |
 
 阶段 3–6 完成时的验证结果（阶段 7 新增测试见 §6.3）：
 
@@ -813,6 +814,14 @@ H 的输入: 域分隔前缀 + 长度前缀编码后的属性字符串
 - 性能：ABE Setup 0.000481 s、KeyGen 0.004593 s、Encrypt 0.002111 s、Decrypt 0.000901 s、A2BE Decrypt 0.000776 s；10 MiB 服务层发布 0.087043 s、解密 0.070898 s；100 MiB 文件 Python 堆峰值 20.046/12.096 MiB，均达到目标。
 - 已关闭缺陷：ABE-D-001（requirements 编码）、ABE-D-002（MCL loader/版本校验）、ABE-D-003（FR-16 导入导出）、ABE-D-004/005（ABE 界面裁剪）。
 - 人工/负责人待完成：用户手册非开发人员实测、真实 Windows ACL/共享目录检查、Git 提交/标签、原 SRS DOCX 合并决定、课堂演示/录屏；详见 [阶段 7–8 用户待办](../阶段7-8_用户待办事项.md)。ABE 的正式安全证明仍引用论文，未作形式化证明。
+
+### 6.4 0.3.0/P0/P1-A 实施记录（2026-12-21）
+
+- 范围：P0-01～P0-07 与 P1-A（FR-20、FR-21）；未实施 P1-B/P2/P3，未修改汇报 PPT。
+- 自动化：项目 `.venv` **272 passed、0 failed、0 skipped**（75.37 秒）；全新 venv 按 `requirements.lock` 安装后 **272 passed**（73.91 秒），`pip check` 通过；0.2.0 基线 221 项保留，新增 51 项。
+- 性能：ABE Setup 0.000493 s、KeyGen 0.004613 s、Encrypt 0.002178 s、Decrypt 0.000922 s、A2BE Decrypt 0.001109 s；10 MiB 服务层发布/解密 0.123978/0.139804 s；100 MiB Python 堆峰值 20.050/12.101 MiB；原登记/核对业务层中位数 0.0343 秒。
+- 接口/数据：`abe.sqlite` v1→v2（`trusted_signers`、`distribution_history`）；签名私钥改为 PKCS#8+DPAPI，旧 PEM 必须显式迁移；v1/v2 密文包兼容；AA 已签名公开参数为新增文件，旧 pk/schema 标为未认证。
+- 人工/负责人待完成：旧真实数据备份与密钥迁移、真实 Windows ACL/共享权限、非开发人员用户手册实测、NFR-01 界面点击耗时、0.3.0 新截图/PPT、最终 Git 提交/标签、原 SRS DOCX 合并；见 [0.3.0 用户待办](../0.3.0_用户待办事项.md) 与 [P0/P1-A 实施报告](abe-p0-p1a-implementation-report.md)。
 
 ## 7. 测试计划
 
@@ -889,7 +898,7 @@ H 的输入: 域分隔前缀 + 长度前缀编码后的属性字符串
 - 公开列表与错误提示不含保密字段；
 - 加密/解密期间窗口可响应，进度正确，失败后状态复位（首版无取消按钮）；
 - 使用 Tkinter 冒烟测试（无图形环境跳过）；对关键页面截图留档（`docs/screenshots/`）；
-- 实际演示流程至少完整执行一次，并记录步骤、结果和截图；用户手册独立实测记录见用户手册 §9。
+- 实际演示流程至少完整执行一次，并记录步骤、结果和截图；用户手册独立实测记录见 0.3.0 用户手册 §10（0.2.0 文档中为 §9）。
 
 ### 7.6 安全测试与代码检查
 
@@ -999,7 +1008,7 @@ H 的输入: 域分隔前缀 + 长度前缀编码后的属性字符串
 | 公开属性名称/密文长度等元数据泄漏 | 隐私不满足“其他都保密” | 字段白名单、受限名称策略、分桶填充、安全测试和威胁模型声明；必要时改为更严格策略隐藏方案 |
 | msk/接收者密钥丢失或被盗 | 数据不可恢复或全部可解密 | 口令加密、OS 权限、离线备份；明确 AA 可托管解密和密钥丢失责任；终端被攻破不在防护范围 |
 | 无动态撤销 | 离职/属性变化者仍可能持有可用旧密钥 | 首版明确限制；属性变更重签发；如需撤销，另行设计时间/身份撤销机制 |
-| 无发送者认证 | 共享目录中可能被伪造包 | 分发目录写权限控制；首版不宣称 sender authentic；可选 RSA 签名扩展 |
+| 无发送者认证（0.2.0 限制） | 共享目录中可能被伪造包 | 0.2.0 依赖分发目录写权限控制；0.3.0 已增加 v2 发送者签名/本地可信联系人（见 §6.4），但旧 v1 包仍无认证 |
 | 需求蔓延、实现超时 | 核心功能无法按期完成 | 先密码核心+CLI，后 UI；把 CP-ABE/在线服务/撤销列为可选；阶段验收 |
 | 大文件造成 UI 卡顿/内存不足 | 可用性差 | 流式分块、工作线程、进度、文件大小上限 |
 | 格式/版本解析漏洞 | 安全或稳定性问题 | 严格长度/上限、拒绝未知版本、模糊测试、路径安全 |

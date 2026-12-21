@@ -307,7 +307,7 @@ def test_header_roundtrip_and_public_field_validation() -> None:
     with pytest.raises(ABEEnvelopeError):
         envelope.EnvelopeHeader.from_dict({**parsed, "file_name": "../evil.txt"})
     with pytest.raises(ABEEnvelopeError):
-        envelope.EnvelopeHeader.from_dict({**parsed, "version": 2})
+        envelope.EnvelopeHeader.from_dict({**parsed, "version": 3})
     with pytest.raises(ABEEnvelopeError):
         envelope.EnvelopeHeader.from_dict(
             {**parsed, "required_attribute_names": ["学院", "学院"]}

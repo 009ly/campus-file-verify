@@ -113,6 +113,16 @@ def _wait_idle(root: tk.Tk, window: AbeWindow, timeout: float = 60.0) -> None:
     root.update()
 
 
+def _wait_main_idle(root: tk.Tk, window, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while window._busy and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.02)
+    if window._busy:
+        raise RuntimeError(f"主窗口后台操作超时：{window.status_var.get()}")
+    root.update()
+
+
 def _render_ready(root: tk.Tk, window: tk.Misc) -> None:
     window.update_idletasks()
     root.update_idletasks()
@@ -184,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         main_window.tree.selection_set(records[0])
         main_window._on_tree_select()
         main_window._verify_selected_file()
+        _wait_main_idle(root, main_window)
         _render_ready(root, root)
 
     main_window._open_abe()
@@ -260,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 设置/帮助页：公钥指纹、导出/备份按钮和已知限制。
-    abe.notebook.select(3)
+    abe.notebook.select(len(abe.notebook.tabs()) - 1)
     _render_ready(root, abe.top)
     _capture(
         args.capture_python,

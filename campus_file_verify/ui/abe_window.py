@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import queue as queue_module
+import subprocess
+import sys
 import threading
 import traceback
 import tkinter as tk
@@ -12,7 +14,10 @@ from typing import Any, Callable
 
 from ..abe import hybrid, keyfiles
 from ..abe.authority import AbePublicContext
+from ..abe.errors import ABEServiceError, UntrustedSignerError
 from ..abe.schema import AttributeSchema, SenderCondition
+from ..abe.trust import read_public_key_file
+from ..crypto import sha256_file
 from ..errors import AppError
 from . import theme
 
@@ -34,13 +39,29 @@ def _center(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> No
 class AbeWindow:
     """独立 ABE 窗口。所有耗时操作在工作线程运行，Tk 控件只在主线程更新。"""
 
-    def __init__(self, parent: tk.Misc, abe_app: Any) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        abe_app: Any,
+        *,
+        register_receipt: Callable[[Path], Any] | None = None,
+        verify_registration: Callable[[int], Any] | None = None,
+        on_registration_created: Callable[[Any], None] | None = None,
+        prefill_source: Path | None = None,
+        source_registration_id: int | None = None,
+    ) -> None:
         self.parent = parent
         self.app = abe_app
         self.paths = abe_app.paths
         self.store = abe_app.store
         self.authority = abe_app.authority
         self.service = abe_app.service
+        self.register_receipt = register_receipt
+        self.verify_registration = verify_registration
+        self.on_registration_created = on_registration_created
+        self._sender_source_registration_id = source_registration_id
+        self._last_decrypted_result: Any = None
+        self._last_decrypted_registered = False
 
         self.top = tk.Toplevel(parent)
         self.top.title("ABE 安全分发")
@@ -62,6 +83,7 @@ class AbeWindow:
         self._sender_unrestricted_label = _UNRESTRICTED_BASE
         self._recipient_no_value_label = _NO_VALUE_BASE
         self._package_by_iid: dict[str, Any] = {}
+        self._trust_records_by_iid: dict[str, Any] = {}
         self._all_buttons: list[ttk.Button] = []
         self._progress_queue: queue_module.Queue | None = None
         self._operation_on_success: Callable[[Any], None] | None = None
@@ -71,6 +93,10 @@ class AbeWindow:
         self._collect_buttons()
         self._load_distribution_path()
         self._refresh_system_state_sync(show_errors=False)
+        self._refresh_trust_view()
+        self._refresh_history_view()
+        if prefill_source is not None:
+            self._set_sender_prefill(prefill_source, source_registration_id)
 
     # --------------------------------------------------------------- 变量
 
@@ -88,6 +114,8 @@ class AbeWindow:
             value="ABE 系统尚未初始化，请先到“属性权威”页初始化。"
         )
         self.sender_file_var = tk.StringVar()
+        self.sender_source_var = tk.StringVar(value="来源登记：未指定")
+        self.public_name_var = tk.StringVar()
         self.sender_preview_var = tk.StringVar(
             value="将公开的受限属性名称：（无）"
         )
@@ -96,10 +124,19 @@ class AbeWindow:
         self.recipient_key_file_var = tk.StringVar()
         self.recipient_key_password_var = tk.StringVar()
         self.recipient_key_info_var = tk.StringVar(value="尚未导入接收者密钥。")
+        try:
+            require_signed = self.service.require_signed_packages()
+        except AppError:
+            require_signed = False
+        self.require_signed_var = tk.BooleanVar(value=require_signed)
         self.package_status_var = tk.StringVar(value="尚未刷新公开列表。")
+        self.received_result_var = tk.StringVar(value="尚未成功解密。")
+        self.history_status_var = tk.StringVar(value="尚未读取分发历史。")
+        self.trust_status_var = tk.StringVar(value="尚未读取可信公钥。")
 
         self.settings_params_var = tk.StringVar(value="—")
         self.settings_schema_var = tk.StringVar(value="—")
+        self.settings_trust_var = tk.StringVar(value="—")
         self.settings_abe_dir_var = tk.StringVar(value=str(self.paths.abe_data_dir))
         self.settings_keys_dir_var = tk.StringVar(value=str(self.paths.abe_keys_dir))
 
@@ -146,6 +183,8 @@ class AbeWindow:
         self._build_authority_tab()
         self._build_sender_tab()
         self._build_recipient_tab()
+        self._build_trust_tab()
+        self._build_history_tab()
         self._build_settings_tab()
 
         status_frame = ttk.Frame(self.top, padding=(14, 2, 14, 10))
@@ -391,6 +430,28 @@ class AbeWindow:
             command=self._choose_sender_file,
         )
         self.choose_sender_file_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Label(
+            file_card,
+            textvariable=self.sender_source_var,
+            style="Muted.Card.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(
+            file_card,
+            text=(
+                "公开显示名（可选，留空则使用原文件名；填写后仅显示名公开，"
+                "原文件名只保存在加密清单中）："
+            ),
+            style="Muted.Card.TLabel",
+            wraplength=900,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Entry(file_card, textvariable=self.public_name_var).grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(4, 0),
+        )
 
         condition_card = ttk.LabelFrame(tab, text=" 发送条件 ", padding=(12, 10))
         condition_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -505,6 +566,12 @@ class AbeWindow:
             command=self._choose_distribution_dir,
         )
         self.recipient_choose_dist_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Checkbutton(
+            distribution_card,
+            text="严格签名模式：拒绝旧版未签名包和未信任签名者",
+            variable=self.require_signed_var,
+            command=self._toggle_require_signed,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         package_card = ttk.LabelFrame(tab, text=" 公开列表 ", padding=(12, 8))
         package_card.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
@@ -542,7 +609,7 @@ class AbeWindow:
         tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
-        package_columns = ("package_id", "file_name", "required_names")
+        package_columns = ("package_id", "file_name", "auth", "required_names")
         self.package_tree = ttk.Treeview(
             tree_frame,
             columns=package_columns,
@@ -553,9 +620,15 @@ class AbeWindow:
         package_headings = {
             "package_id": "包标识",
             "file_name": "公开文件名",
+            "auth": "签名格式（解密时验证）",
             "required_names": "受限属性名称",
         }
-        package_widths = {"package_id": 520, "file_name": 180, "required_names": 360}
+        package_widths = {
+            "package_id": 300,
+            "file_name": 150,
+            "auth": 150,
+            "required_names": 260,
+        }
         for column in package_columns:
             self.package_tree.heading(column, text=package_headings[column])
             self.package_tree.column(
@@ -588,6 +661,252 @@ class AbeWindow:
             text="先导入自己的密钥并选择密文包；解密失败统一提示，不覆盖已有文件。",
             style="Muted.TLabel",
         ).grid(row=0, column=1, sticky="w", padx=(10, 0))
+
+        followup = ttk.Frame(action_row)
+        followup.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        followup.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            followup,
+            textvariable=self.received_result_var,
+            style="Muted.TLabel",
+            wraplength=760,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        self.register_receipt_button = ttk.Button(
+            followup,
+            text="验证并登记…",
+            command=self._register_decrypted_file,
+        )
+        self.register_receipt_button.grid(row=0, column=1, padx=(8, 0))
+        self.open_location_button = ttk.Button(
+            followup,
+            text="打开文件位置",
+            command=self._open_decrypted_location,
+        )
+        self.open_location_button.grid(row=0, column=2, padx=(8, 0))
+
+    # ----------------------------------------------------------- 可信公钥
+
+    def _build_trust_tab(self) -> None:
+        tab = self._make_scroll_tab("可信公钥")
+        tab.grid_columnconfigure(0, weight=1)
+
+        info = ttk.Frame(tab)
+        info.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(
+            info,
+            text=(
+                "本页只管理公开验签公钥：AA 公钥用于验证已签名公开参数，发送者公钥"
+                "用于验证 v2 密文包。导入前应通过独立可信渠道核对指纹；程序不会"
+                "自动信任密文包中携带的公钥。"
+            ),
+            style="DialogMeta.TLabel",
+            wraplength=920,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            info,
+            textvariable=self.settings_trust_var,
+            style="Muted.Card.TLabel",
+            wraplength=920,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+        tree_card = ttk.LabelFrame(tab, text=" 已登记可信公钥 ", padding=(12, 8))
+        tree_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        tree_card.grid_columnconfigure(0, weight=1)
+        top_row = ttk.Frame(tree_card, style="Card.TFrame")
+        top_row.grid(row=0, column=0, sticky="ew")
+        top_row.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            top_row,
+            textvariable=self.trust_status_var,
+            style="Muted.Card.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self.refresh_trust_button = ttk.Button(
+            top_row,
+            text="刷新",
+            command=self._refresh_trust_view,
+        )
+        self.refresh_trust_button.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.revoke_trust_button = ttk.Button(
+            top_row,
+            text="撤销所选信任",
+            command=self._revoke_selected_trust,
+        )
+        self.revoke_trust_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+        tree_frame = ttk.Frame(tree_card, style="Card.TFrame")
+        tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        tree_frame.grid_columnconfigure(0, weight=1)
+        trust_columns = ("role", "label", "fingerprint", "status", "added_at")
+        self.trust_tree = ttk.Treeview(
+            tree_frame,
+            columns=trust_columns,
+            show="headings",
+            height=9,
+            selectmode="browse",
+        )
+        trust_headings = {
+            "role": "角色",
+            "label": "标签",
+            "fingerprint": "公钥指纹",
+            "status": "状态",
+            "added_at": "登记时间",
+        }
+        trust_widths = {
+            "role": 80,
+            "label": 180,
+            "fingerprint": 520,
+            "status": 90,
+            "added_at": 150,
+        }
+        for column in trust_columns:
+            self.trust_tree.heading(column, text=trust_headings[column])
+            self.trust_tree.column(
+                column,
+                width=trust_widths[column],
+                minwidth=70,
+                anchor="w",
+                stretch=column in {"label", "fingerprint"},
+            )
+        self.trust_tree.grid(row=0, column=0, sticky="nsew")
+        trust_scroll = ttk.Scrollbar(
+            tree_frame, orient="vertical", command=self.trust_tree.yview
+        )
+        trust_scroll.grid(row=0, column=1, sticky="ns")
+        self.trust_tree.configure(yscrollcommand=trust_scroll.set)
+        self.trust_tree.bind("<<TreeviewSelect>>", self._on_trust_select)
+
+        import_row = ttk.Frame(tab)
+        import_row.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.import_aa_public_button = ttk.Button(
+            import_row,
+            text="导入 AA 验签公钥…",
+            command=lambda: self._import_trusted_key("aa"),
+        )
+        self.import_aa_public_button.grid(row=0, column=0)
+        self.import_sender_public_button = ttk.Button(
+            import_row,
+            text="导入发送者公钥…",
+            command=lambda: self._import_trusted_key("sender"),
+        )
+        self.import_sender_public_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Label(
+            import_row,
+            text="发送者公钥可从其另行交付的公钥文件导入；不要使用随包携带的公钥直接信任。",
+            style="Muted.TLabel",
+        ).grid(row=0, column=2, sticky="w", padx=(10, 0))
+
+        signed_card = ttk.LabelFrame(tab, text=" AA 公开参数签名与导入 ", padding=(12, 10))
+        signed_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        self.export_aa_public_button = ttk.Button(
+            signed_card,
+            text="导出本机 AA 验签公钥…",
+            command=self._export_aa_public_key,
+        )
+        self.export_aa_public_button.grid(row=0, column=0)
+        self.export_signed_params_button = ttk.Button(
+            signed_card,
+            text="导出已签名公开参数…",
+            command=self._export_signed_public_parameters,
+        )
+        self.export_signed_params_button.grid(row=0, column=1, padx=(8, 0))
+        self.import_signed_params_button = ttk.Button(
+            signed_card,
+            text="导入已签名公开参数…",
+            command=self._import_signed_public_parameters,
+        )
+        self.import_signed_params_button.grid(row=0, column=2, padx=(8, 0))
+        ttk.Label(
+            signed_card,
+            text=(
+                "发送者端流程：先导入 AA 验签公钥并核对指纹，再导入 public-parameters.json。"
+                "仅拥有 pk.json/schema.json 的旧数据目录仍可使用，但会明确标为旧版未认证。"
+            ),
+            style="Muted.Card.TLabel",
+            wraplength=900,
+            justify="left",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+    # ----------------------------------------------------------- 分发历史
+
+    def _build_history_tab(self) -> None:
+        tab = self._make_scroll_tab("分发历史")
+        tab.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            tab,
+            text=(
+                "本地发件/收件历史只记录包 ID、业务状态和引用登记编号，"
+                "不保存文件路径、属性值或明文内容。"
+            ),
+            style="DialogMeta.TLabel",
+            wraplength=920,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        card = ttk.LabelFrame(tab, text=" 本机分发记录 ", padding=(12, 8))
+        card.grid(row=1, column=0, sticky="nsew")
+        card.grid_columnconfigure(0, weight=1)
+        top_row = ttk.Frame(card, style="Card.TFrame")
+        top_row.grid(row=0, column=0, sticky="ew")
+        top_row.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            top_row,
+            textvariable=self.history_status_var,
+            style="Muted.Card.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self.refresh_history_button = ttk.Button(
+            top_row,
+            text="刷新",
+            command=self._refresh_history_view,
+        )
+        self.refresh_history_button.grid(row=0, column=1, sticky="e")
+        tree_frame = ttk.Frame(card, style="Card.TFrame")
+        tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        tree_frame.grid_columnconfigure(0, weight=1)
+        history_columns = (
+            "occurred_at",
+            "direction",
+            "package_id",
+            "state",
+            "registration_id",
+        )
+        self.history_tree = ttk.Treeview(
+            tree_frame,
+            columns=history_columns,
+            show="headings",
+            height=12,
+            selectmode="browse",
+        )
+        history_headings = {
+            "occurred_at": "时间",
+            "direction": "方向",
+            "package_id": "包标识",
+            "state": "业务状态",
+            "registration_id": "引用登记编号",
+        }
+        history_widths = {
+            "occurred_at": 160,
+            "direction": 70,
+            "package_id": 340,
+            "state": 110,
+            "registration_id": 120,
+        }
+        for column in history_columns:
+            self.history_tree.heading(column, text=history_headings[column])
+            self.history_tree.column(
+                column,
+                width=history_widths[column],
+                minwidth=70,
+                anchor="w",
+                stretch=column == "package_id",
+            )
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        history_scroll = ttk.Scrollbar(
+            tree_frame, orient="vertical", command=self.history_tree.yview
+        )
+        history_scroll.grid(row=0, column=1, sticky="ns")
+        self.history_tree.configure(yscrollcommand=history_scroll.set)
 
     # --------------------------------------------------------- 设置与帮助
 
@@ -622,6 +941,7 @@ class AbeWindow:
         info_rows = (
             ("系统参数指纹：", self.settings_params_var),
             ("属性字典版本：", self.settings_schema_var),
+            ("公开参数信任：", self.settings_trust_var),
             ("ABE 数据目录：", self.settings_abe_dir_var),
             ("接收者密钥目录：", self.settings_keys_dir_var),
         )
@@ -637,10 +957,10 @@ class AbeWindow:
                 justify="left",
             ).grid(row=row, column=1, sticky="w", pady=(0 if row == 0 else 4, 0))
         public_actions = ttk.Frame(info_card, style="Card.TFrame")
-        public_actions.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        public_actions.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self.import_public_button = ttk.Button(
             public_actions,
-            text="导入公开参数…",
+            text="导入旧版未签名参数…",
             command=self._import_public_parameters,
         )
         self.import_public_button.grid(row=0, column=0)
@@ -657,7 +977,7 @@ class AbeWindow:
         )
         self.export_schema_button.grid(row=0, column=2, padx=(8, 0))
         admin_actions = ttk.Frame(info_card, style="Card.TFrame")
-        admin_actions.grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        admin_actions.grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.backup_button = ttk.Button(
             admin_actions,
             text="备份 ABE 数据…",
@@ -678,11 +998,15 @@ class AbeWindow:
         self.audit_button.grid(row=0, column=2, padx=(8, 0))
         ttk.Label(
             info_card,
-            text="发送者模式无需 msk：导入 AA 导出的 pk.json 与 schema.json 后即可在“加密发布”页使用。",
+            text=(
+                "发送者模式无需 msk：新版流程先在“可信公钥”页导入 AA 验签公钥，"
+                "再导入已签名公开参数清单；旧版 pk.json/schema.json 仍可导入，"
+                "但会明确标为旧版未认证。"
+            ),
             style="Muted.Card.TLabel",
             wraplength=900,
             justify="left",
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         help_card = ttk.LabelFrame(tab, text=" 已知限制与安全提醒 ", padding=(12, 10))
         help_card.grid(row=2, column=0, sticky="nsew")
@@ -705,16 +1029,19 @@ class AbeWindow:
         self.help_text.grid(row=0, column=0, sticky="nsew")
         self.help_text.insert(
             "1.0",
-            "1. 首版发送条件为“每个属性维度选择具体值或不限”的合取条件，"
+            "1. 发送条件为“每个属性维度选择具体值或不限”的合取条件，"
             "不支持同维度多值 OR、任意 AND/OR 布尔策略和否定条件。\n"
-            "2. 不提供动态撤销和发送者认证；旧接收者密钥在重签发后仍然有效。"
-            "属性权威（AA）受信任，能够签发任意接收者密钥。\n"
+            "2. v2 密文包提供发送者 RSA-PSS 签名，但首次出现的签名者公钥必须"
+            "通过独立可信渠道核对后导入“可信公钥”；未登记的签名者默认拒绝，"
+            "人工确认后仅能以“未曾信任”状态解密。旧版 v1 包未签名，不会显示为"
+            "已认证。AA 会签发任意有效接收者密钥，不提供密钥动态撤销。\n"
             "3. 公开信息仅为文件显示名、受限属性名称和必要协议字段；"
             "属性值、文件内容、密钥等不公开。受限属性名称会暴露受限维度。\n"
             "4. msk、接收者密钥和口令不得放入分发目录；请将 ABE 数据目录"
-            "和备份保存在受操作系统权限保护的位置。\n"
+            "和备份保存在受操作系统权限保护的位置。签名私钥由本机 OS 保管库"
+            "保护，旧版未加密签名私钥须显式迁移。\n"
             "5. ABE 提供 IND-CPA 和密文匿名性，文件完整性由 AES-GCM 保护；"
-            "不宣称发送者认证、CCA 安全或全策略隐藏。\n"
+            "不宣称 CCA 安全或全策略隐藏。\n"
             "6. BN254 约 100-bit 安全等级；课程演示可使用同一台电脑，"
             "真实多用户部署应使用不同的操作系统账户或设备。",
         )
@@ -756,7 +1083,10 @@ class AbeWindow:
         if self._system_exists:
             self.system_state_var.set("已初始化")
         elif self._public_context is not None:
-            self.system_state_var.set("仅公开参数（发送者模式）")
+            if self._public_context.trust_state == "aa_signed":
+                self.system_state_var.set("仅公开参数（已签名验证）")
+            else:
+                self.system_state_var.set("仅公开参数（旧版未认证）")
         else:
             self.system_state_var.set("未初始化")
         if self._public_context is not None:
@@ -764,14 +1094,42 @@ class AbeWindow:
             self.system_params_var.set(context.params_id)
             self.system_schema_var.set(str(context.schema.version))
             if self._system_exists:
+                signer_hint = (
+                    f"；AA 验签公钥指纹 {context.signer_key_id[:16]}…"
+                    if context.signer_key_id
+                    else "；AA 签名身份尚未生成"
+                )
                 self.sender_context_var.set(
                     f"ABE 系统可用：参数指纹 {context.params_id[:16]}…，"
-                    f"属性字典版本 {context.schema.version}"
+                    f"属性字典版本 {context.schema.version}{signer_hint}"
+                )
+                self.settings_trust_var.set(
+                    "本机属性权威系统"
+                    + (
+                        f"；AA 验签公钥指纹 {context.signer_key_id}"
+                        if context.signer_key_id
+                        else "；AA 签名身份尚未生成（首次导出签名参数时生成）"
+                    )
+                )
+            elif context.trust_state == "aa_signed":
+                self.sender_context_var.set(
+                    f"公开参数可用（AA 签名已验证）：参数指纹 {context.params_id[:16]}…，"
+                    f"属性字典版本 {context.schema.version}；签名者 "
+                    f"{context.signer_key_id[:16]}…"
+                )
+                self.settings_trust_var.set(
+                    f"AA 签名清单验证通过；签名者公钥指纹 {context.signer_key_id}；"
+                    f"系统 ID {context.system_id}"
                 )
             else:
                 self.sender_context_var.set(
-                    f"公开参数可用（发送者模式）：参数指纹 {context.params_id[:16]}…，"
+                    f"公开参数可用（旧版未签名，未认证 AA 来源）："
+                    f"参数指纹 {context.params_id[:16]}…，"
                     f"属性字典版本 {context.schema.version}"
+                )
+                self.settings_trust_var.set(
+                    "旧版未认证公开参数：只有 pk.json/schema.json，没有 AA 签名清单；"
+                    "请通过可信渠道改用已签名公开参数。"
                 )
             self.settings_params_var.set(context.params_id)
             self.settings_schema_var.set(str(context.schema.version))
@@ -784,6 +1142,7 @@ class AbeWindow:
             )
             self.settings_params_var.set("—")
             self.settings_schema_var.set("—")
+            self.settings_trust_var.set("—")
 
     def _refresh_issued_keys(self) -> None:
         try:
@@ -973,6 +1332,22 @@ class AbeWindow:
             self.recipient_export_package_button.state(["disabled"])
         if self._recipient_key is None or not self.package_tree.selection():
             self.recipient_decrypt_button.state(["disabled"])
+        if not self._system_exists:
+            self.export_aa_public_button.state(["disabled"])
+            self.export_signed_params_button.state(["disabled"])
+        else:
+            self.import_signed_params_button.state(["disabled"])
+        if not self.trust_tree.selection():
+            self.revoke_trust_button.state(["disabled"])
+        if self._last_decrypted_result is None:
+            self.open_location_button.state(["disabled"])
+            self.register_receipt_button.state(["disabled"])
+        elif (
+            self._last_decrypted_registered
+            or self.register_receipt is None
+            or self._busy
+        ):
+            self.register_receipt_button.state(["disabled"])
         if self._busy:
             for button in self._all_buttons:
                 button.state(["disabled"])
@@ -988,6 +1363,25 @@ class AbeWindow:
         if chosen:
             self.schema_file_var.set(chosen)
 
+    def _set_sender_prefill(
+        self,
+        source: str | Path,
+        registration_id: int | None = None,
+    ) -> None:
+        path = Path(source)
+        self._sender_file_path = path
+        self.sender_file_var.set(str(path))
+        self.public_name_var.set("")
+        self._sender_source_registration_id = registration_id
+        if registration_id is not None:
+            self.sender_source_var.set(
+                f"来源登记：登记编号 {registration_id}（发布前会再次核对当前文件）"
+            )
+        else:
+            self.sender_source_var.set("来源登记：未指定（手动选择文件）")
+        self.status_var.set("已从登记记录预填发送文件。")
+        self._update_control_states()
+
     def _choose_sender_file(self) -> None:
         chosen = filedialog.askopenfilename(
             parent=self.top,
@@ -998,7 +1392,11 @@ class AbeWindow:
             return
         self._sender_file_path = Path(chosen)
         self.sender_file_var.set(chosen)
+        self.public_name_var.set("")
+        self._sender_source_registration_id = None
+        self.sender_source_var.set("来源登记：未指定（手动选择文件）")
         self.status_var.set("已选择待发布文件。")
+        self._update_control_states()
 
     def _choose_distribution_dir(self) -> None:
         current = Path(self.distribution_var.get() or str(self.paths.distribution_dir))
@@ -1135,11 +1533,28 @@ class AbeWindow:
         )
 
     def _warn_audit(self, result: Any) -> None:
-        if bool(getattr(result, "audit_saved", True)):
+        warnings: list[str] = []
+        if not bool(getattr(result, "audit_saved", True)):
+            warnings.append(
+                "本地审计记录未保存："
+                + (
+                    getattr(result, "audit_error", "")
+                    or "本次主操作已完成，但审计记录写入失败。"
+                )
+            )
+        if not bool(getattr(result, "history_saved", True)):
+            warnings.append(
+                "本地分发历史未保存："
+                + (
+                    getattr(result, "history_error", "")
+                    or "本次主操作已完成，但分发历史写入失败。"
+                )
+            )
+        if not warnings:
             return
         messagebox.showwarning(
-            "审计记录未保存",
-            getattr(result, "audit_error", "") or "本次操作已完成，但本地审计记录未保存。",
+            "本地记录未完整保存",
+            "\n\n".join(warnings),
             parent=self.top,
         )
 
@@ -1339,14 +1754,31 @@ class AbeWindow:
             if not confirm_all:
                 return
         file_path = self._sender_file_path
+        source_registration_id = self._sender_source_registration_id
+        public_display_name = self.public_name_var.get().strip() or None
 
         def task(progress: ProgressCallback):
+            if source_registration_id is not None:
+                if self.verify_registration is None:
+                    raise ABEServiceError(
+                        "来源登记校验服务不可用，已阻止发布；请改从主窗口选择登记记录发起。"
+                    )
+                outcome = self.verify_registration(source_registration_id)
+                if (
+                    outcome.content_result != "一致"
+                    or outcome.signature_result != "通过"
+                ):
+                    raise ABEServiceError(
+                        "来源登记当前文件的内容摘要或签名校验未通过，已阻止发布。"
+                    )
             return self.service.publish(
                 file_path,
                 condition,
                 distribution_dir=distribution,
                 confirm_all_unrestricted=confirm_all,
                 progress=progress,
+                source_registration_id=source_registration_id,
+                public_display_name=public_display_name,
             )
 
         def done(result) -> None:
@@ -1355,6 +1787,28 @@ class AbeWindow:
                 if result.required_attribute_names
                 else "（无）"
             )
+            if result.envelope_version == 2:
+                signature_text = (
+                    "v2 发送者签名包（RSA-PSS/SHA-256）"
+                    + (
+                        f"\n签名者公钥：{result.signer_key_id}"
+                        if result.signer_key_id
+                        else ""
+                    )
+                )
+            else:
+                signature_text = "v1 旧版未签名包"
+            source_text = (
+                f"\n来源登记编号：{result.source_registration_id}"
+                if result.source_registration_id is not None
+                else ""
+            )
+            original_name_text = (
+                f"\n加密原文件名：{result.original_file_name}"
+                if result.original_file_name
+                and result.original_file_name != result.file_name
+                else ""
+            )
             self.status_var.set(f"密文包发布完成：{result.package_id}")
             messagebox.showinfo(
                 "发布成功",
@@ -1362,10 +1816,13 @@ class AbeWindow:
                 f"包 ID：{result.package_id}\n"
                 f"公开文件名：{result.file_name}\n"
                 f"公开受限属性：{public_names}\n"
+                f"签名格式：{signature_text}"
+                f"{source_text}{original_name_text}\n"
                 f"包文件：{result.package_path}",
                 parent=self.top,
             )
             self._warn_audit(result)
+            self._refresh_history_view()
 
         self._run_operation("正在加密并发布文件…", task, done)
 
@@ -1432,22 +1889,28 @@ class AbeWindow:
             iid = str(index)
             self._package_by_iid[iid] = package
             names = "、".join(package.required_attribute_names) or "（无）"
+            auth_text = (
+                "v2 带签名（解密时验签）"
+                if package.envelope_version == 2
+                else "v1 未签名旧版"
+            )
             self.package_tree.insert(
                 "",
                 "end",
                 iid=iid,
-                values=(package.package_id, package.file_name, names),
+                values=(package.package_id, package.file_name, auth_text, names),
             )
         if result.packages:
             self.package_status_var.set(
-                f"已发现 {len(result.packages)} 个有效密文包。"
+                f"已发现 {len(result.packages)} 个结构可解析的密文包；"
+                "签名与发送者信任将在解密时验证。"
             )
         else:
-            self.package_status_var.set("暂无有效密文包。")
+            self.package_status_var.set("暂无可解析的密文包。")
         if result.skipped_count:
             self.package_status_var.set(
                 self.package_status_var.get()
-                + f" 已跳过 {result.skipped_count} 个无法识别的文件。"
+                + f" 已跳过 {result.skipped_count} 个无法解析的文件。"
             )
         self.status_var.set(
             f"公开列表刷新完成：有效 {len(result.packages)} 个，"
@@ -1500,6 +1963,11 @@ class AbeWindow:
 
         def done(result) -> None:
             imported, failures = result
+            audit_failures = [
+                item.audit_error or "本地审计记录未保存。"
+                for item in imported
+                if not item.audit_saved
+            ]
             lines = []
             if imported:
                 lines.append(f"成功导入 {len(imported)} 个密文包。")
@@ -1516,6 +1984,13 @@ class AbeWindow:
                 messagebox.showwarning("部分导入完成", text, parent=self.top)
             else:
                 messagebox.showerror("导入失败", text or "没有可导入的密文包。", parent=self.top)
+            if audit_failures:
+                messagebox.showwarning(
+                    "审计记录未保存",
+                    "部分密文包已经导入，但以下本地审计记录未保存：\n"
+                    + "\n".join("· " + message for message in audit_failures[:5]),
+                    parent=self.top,
+                )
             self.status_var.set(
                 f"密文包导入：成功 {len(imported)} 个，失败 {len(failures)} 个。"
             )
@@ -1559,12 +2034,13 @@ class AbeWindow:
             return self.service.export_package(package_path, target)
 
         def done(result) -> None:
-            self.status_var.set(f"密文包已导出：{result}")
+            self.status_var.set(f"密文包已导出：{result.path}")
             messagebox.showinfo(
                 "导出完成",
-                f"密文包已导出：{result}",
+                f"密文包已导出：{result.path}",
                 parent=self.top,
             )
+            self._warn_audit(result)
 
         self._run_operation("正在导出密文包…", task, done)
 
@@ -1609,30 +2085,571 @@ class AbeWindow:
                 parent=self.top,
             )
             return
-        recipient_key = self._recipient_key
-        package_path = package.path
+        self._start_decrypt(
+            package.path,
+            self._recipient_key,
+            output_path,
+            allow_untrusted_signer=False,
+        )
+
+    def _start_decrypt(
+        self,
+        package_path: Path,
+        recipient_key: Any,
+        output_path: Path,
+        *,
+        allow_untrusted_signer: bool,
+    ) -> None:
+        def task(progress: ProgressCallback):
+            try:
+                return self.service.decrypt(
+                    package_path,
+                    recipient_key,
+                    output_path,
+                    progress=progress,
+                    allow_untrusted_signer=allow_untrusted_signer,
+                )
+            except UntrustedSignerError as exc:
+                # 这是需要用户一次显式确认的“未知签名者”，不是一般解密失败。
+                return exc
+
+        def done(result) -> None:
+            if isinstance(result, UntrustedSignerError):
+                if self._strict_mode_enabled():
+                    self.status_var.set("严格模式已开启，未信任签名者不能继续解密。")
+                    messagebox.showerror(
+                        "严格签名模式",
+                        "当前已开启严格签名模式：发送者公钥未登记为可信联系人，"
+                        "不能以“未曾信任”状态继续解密。\n\n"
+                        f"签名者公钥指纹：{result.signer_key_id}\n\n"
+                        "请先通过独立可信渠道导入并信任该发送者公钥。",
+                        parent=self.top,
+                    )
+                    return
+                if messagebox.askyesno(
+                    "签名者尚未信任",
+                    "密文包由以下公钥签名，但它尚未登记为可信发送者：\n\n"
+                    f"{result.signer_key_id}\n\n"
+                    "请通过独立可信渠道核对指纹。若暂不信任，可只对本次解密"
+                    "以“未曾信任”状态继续；解密后不会自动将其加入可信联系人。\n\n"
+                    "是否仅本次以“未曾信任”状态继续解密？",
+                    parent=self.top,
+                ):
+                    self._start_decrypt(
+                        package_path,
+                        recipient_key,
+                        output_path,
+                        allow_untrusted_signer=True,
+                    )
+                else:
+                    self.status_var.set("已取消解密：发送者公钥未曾信任。")
+                return
+            self._handle_decrypt_success(result)
+
+        self._run_operation("正在解密领取文件…", task, done)
+
+    def _strict_mode_enabled(self) -> bool:
+        try:
+            return self.service.require_signed_packages()
+        except AppError:
+            return False
+
+    def _toggle_require_signed(self) -> None:
+        required = bool(self.require_signed_var.get())
+        try:
+            audit_saved, audit_error = self.service.set_require_signed_packages(required)
+        except AppError as exc:
+            self.require_signed_var.set(not required)
+            messagebox.showerror("设置失败", str(exc), parent=self.top)
+            return
+        self.status_var.set(
+            "严格签名模式已开启：拒绝旧版未签名包和未信任签名者。"
+            if required
+            else "严格签名模式已关闭：旧版未签名包仍会显示未认证警告。"
+        )
+        if not audit_saved:
+            messagebox.showwarning(
+                "设置已保存但审计未保存",
+                audit_error or "设置已生效，但本地审计记录未保存。",
+                parent=self.top,
+            )
+
+    @staticmethod
+    def _signature_status_text(result: Any) -> str:
+        if result.signature_status == "trusted":
+            return "发送者签名已验证，且公钥位于可信联系人中"
+        if result.signature_status == "untrusted":
+            return "发送者签名密码学有效，但公钥未曾信任（本次人工确认继续）"
+        if result.signature_status == "unsigned":
+            return "旧版 v1 密文包未签名，不能认证发送者身份"
+        return "发送者签名状态未知"
+
+    def _handle_decrypt_success(self, result: Any) -> None:
+        self._last_decrypted_result = result
+        self._last_decrypted_registered = False
+        auth_text = self._signature_status_text(result)
+        signer_text = (
+            f"；签名者 {result.signer_key_id[:16]}…"
+            if result.signer_key_id
+            else ""
+        )
+        self.received_result_var.set(
+            f"上次解密：{result.file_name}；{auth_text}{signer_text}；尚未登记。"
+        )
+        self.status_var.set(
+            f"解密完成：{result.output_path}（{auth_text}）"
+        )
+        signature_detail = (
+            f"签名状态：{auth_text}\n"
+            + (f"签名者公钥：{result.signer_key_id}\n" if result.signer_key_id else "")
+        )
+        public_name_detail = (
+            f"公开显示名：{result.public_file_name}\n"
+            if result.public_file_name
+            and result.public_file_name != result.file_name
+            else ""
+        )
+        message = (
+            "文件解密并保存成功。\n\n"
+            f"保存位置：{result.output_path}\n"
+            f"已验证原文件名：{result.file_name}\n"
+            f"{public_name_detail}"
+            f"原文件大小：{result.original_size} 字节\n"
+            f"{signature_detail}"
+            "如需纳入本地登记，请使用下方“验证并登记…”。"
+        )
+        if result.signature_status == "trusted":
+            messagebox.showinfo("解密完成", message, parent=self.top)
+        else:
+            messagebox.showwarning("解密完成但发送者未认证", message, parent=self.top)
+        self._warn_audit(result)
+        self._update_control_states()
+        self._refresh_history_view()
+
+    def _register_decrypted_file(self) -> None:
+        result = self._last_decrypted_result
+        if result is None:
+            messagebox.showinfo(
+                "尚无解密结果",
+                "请先成功解密一个密文包。",
+                parent=self.top,
+            )
+            return
+        if self.register_receipt is None:
+            messagebox.showerror(
+                "无法登记",
+                "当前窗口未接入本地登记服务；请从主窗口重新打开 ABE 窗口再试。",
+                parent=self.top,
+            )
+            return
+        if self._last_decrypted_registered:
+            messagebox.showinfo(
+                "已经登记",
+                "上次解密文件已经完成本地登记。",
+                parent=self.top,
+            )
+            return
+        if result.signature_status != "trusted":
+            if not messagebox.askyesno(
+                "发送者未认证",
+                "该密文包未提供已信任的发送者签名。\n\n"
+                "继续仅执行本机摘要校验并由当前用户本地签名登记；这不会把发送者"
+                "标记为已认证。是否继续？",
+                parent=self.top,
+            ):
+                return
+
+        decrypted_result = result
 
         def task(progress: ProgressCallback):
-            return self.service.decrypt(
-                package_path,
-                recipient_key,
-                output_path,
-                progress=progress,
+            output_path = decrypted_result.output_path
+            try:
+                actual_size = output_path.stat().st_size
+            except OSError as exc:
+                raise ABEServiceError("解密文件已不存在或不可访问，无法登记。") from exc
+            if actual_size != decrypted_result.original_size:
+                raise ABEServiceError("解密文件大小与解密结果不一致，拒绝登记。")
+            if sha256_file(output_path) != decrypted_result.sha256:
+                raise ABEServiceError("解密文件摘要与解密结果不一致，拒绝登记。")
+            registration = self.register_receipt(output_path)
+            if registration is None:
+                raise ABEServiceError("本地登记服务未返回登记记录。")
+            history_saved, history_error = self.service.record_received_registration(
+                decrypted_result.package_id,
+                registration.id,
+            )
+            return registration, history_saved, history_error
+
+        def done(result_tuple) -> None:
+            registration, history_saved, history_error = result_tuple
+            self._last_decrypted_registered = True
+            self.received_result_var.set(
+                f"上次解密：{decrypted_result.file_name}；"
+                f"{self._signature_status_text(decrypted_result)}；"
+                f"已登记，登记编号 {registration.id}。"
+            )
+            self.status_var.set(
+                f"解密文件已验证并登记：登记编号 {registration.id}。"
+            )
+            if self.on_registration_created is not None:
+                try:
+                    self.on_registration_created(registration)
+                except Exception as exc:  # noqa: BLE001
+                    self._show_unexpected("刷新主窗口登记列表", exc)
+            messagebox.showinfo(
+                "登记完成",
+                "解密文件已通过本机摘要校验，并由当前用户的本地签名密钥登记。\n\n"
+                f"登记编号：{registration.id}\n"
+                f"文件：{registration.file_name}\n"
+                f"文件指纹：{registration.digest}\n\n"
+                "该登记只证明接收者本机验证和签名，不改变发送者信任状态。",
+                parent=self.top,
+            )
+            if not history_saved:
+                messagebox.showwarning(
+                    "分发历史未保存",
+                    history_error or "本地登记已完成，但收件历史记录未保存。",
+                    parent=self.top,
+                )
+            self._update_control_states()
+            self._refresh_history_view()
+
+        self._run_operation("正在校验摘要并登记解密文件…", task, done)
+
+    def _open_decrypted_location(self) -> None:
+        result = self._last_decrypted_result
+        if result is None:
+            return
+        path = Path(result.output_path)
+        if not path.exists():
+            messagebox.showinfo(
+                "文件不存在",
+                "上次解密保存的文件已不存在或已被移动。",
+                parent=self.top,
+            )
+            return
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except OSError as exc:
+            messagebox.showerror(
+                "无法打开文件位置",
+                f"未能调用系统文件管理器：{exc}",
+                parent=self.top,
+            )
+
+    # ----------------------------------------------------- 可信公钥与历史
+
+    def _refresh_trust_view(self) -> None:
+        try:
+            records = self.service.list_trusted_public_keys()
+        except AppError as exc:
+            records = ()
+            self.trust_status_var.set(f"读取可信公钥失败：{exc}")
+        else:
+            trusted_count = sum(
+                1 for record in records if record.status == "trusted"
+            )
+            self.trust_status_var.set(
+                f"本机共 {len(records)} 条可信公钥记录，其中 {trusted_count} 条处于可信状态。"
+            )
+        self.trust_tree.delete(*self.trust_tree.get_children())
+        self._trust_records_by_iid = {}
+        for index, record in enumerate(records):
+            iid = str(index)
+            self._trust_records_by_iid[iid] = record
+            role_text = "AA" if record.role == "aa" else "发送者"
+            status_text = "可信" if record.status == "trusted" else "已撤销"
+            self.trust_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    role_text,
+                    record.label or "（未命名）",
+                    record.key_id,
+                    status_text,
+                    record.added_at,
+                ),
+            )
+        self._update_control_states()
+
+    def _on_trust_select(self, _event: object = None) -> None:
+        self._update_control_states()
+
+    def _import_trusted_key(self, role: str) -> None:
+        if role not in {"aa", "sender"}:
+            return
+        role_text = "AA 公开参数验签公钥" if role == "aa" else "发送者签名公钥"
+        chosen = filedialog.askopenfilename(
+            parent=self.top,
+            title=f"选择{role_text} PEM 文件",
+            filetypes=[("RSA 公钥 PEM", "*.pem"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        key_path = Path(chosen)
+        try:
+            key_id, _pem = read_public_key_file(key_path)
+        except AppError as exc:
+            messagebox.showerror("公钥文件无效", str(exc), parent=self.top)
+            return
+        if not messagebox.askyesno(
+            "确认信任公钥",
+            f"将登记以下公钥为{role_text}。\n\n"
+            f"公钥指纹：\n{key_id}\n\n"
+            "请先通过独立可信渠道核对上述指纹；不要仅凭密文包或邮件中的"
+            "自述信息决定信任。\n\n确认导入并信任？",
+            parent=self.top,
+        ):
+            return
+        label = (
+            "AA 验签公钥：" if role == "aa" else "发送者："
+        ) + key_path.stem
+
+        def task(_progress: ProgressCallback):
+            return self.service.import_trusted_public_key(
+                key_path,
+                role=role,
+                label=label,
+            )
+
+        def done(record) -> None:
+            self._refresh_trust_view()
+            if role == "aa":
+                self._refresh_system_state_sync(show_errors=True)
+            self.status_var.set(
+                f"已登记{role_text}：{record.key_id[:16]}…"
+            )
+            messagebox.showinfo(
+                "可信公钥已登记",
+                f"{role_text}已登记为可信。\n\n"
+                f"标签：{record.label}\n"
+                f"公钥指纹：{record.key_id}",
+                parent=self.top,
+            )
+
+        self._run_operation(f"正在登记{role_text}…", task, done)
+
+    def _revoke_selected_trust(self) -> None:
+        selection = self.trust_tree.selection()
+        if not selection:
+            messagebox.showinfo(
+                "尚未选择记录",
+                "请先在可信公钥列表中选择要撤销信任的记录。",
+                parent=self.top,
+            )
+            return
+        record = self._trust_records_by_iid.get(selection[0])
+        if record is None:
+            return
+        role_text = "AA 验签公钥" if record.role == "aa" else "发送者公钥"
+        if not messagebox.askyesno(
+            "确认撤销信任",
+            f"撤销后，该{role_text}将不再用于后续公开参数或 v2 密文包验证。\n\n"
+            f"公钥指纹：{record.key_id}\n\n是否继续？",
+            parent=self.top,
+        ):
+            return
+        key_id = record.key_id
+        role = record.role
+
+        def task(_progress: ProgressCallback):
+            self.service.revoke_trusted_public_key(key_id, role=role)
+
+        def done(_result) -> None:
+            self._refresh_trust_view()
+            if role == "aa":
+                self._refresh_system_state_sync(show_errors=True)
+            self.status_var.set(f"已撤销信任：{key_id[:16]}…")
+            messagebox.showinfo(
+                "信任已撤销",
+                f"已撤销该{role_text}的本地信任。",
+                parent=self.top,
+            )
+
+        self._run_operation(f"正在撤销{role_text}信任…", task, done)
+
+    def _refresh_history_view(self) -> None:
+        try:
+            records = self.service.list_distribution_history()
+        except AppError as exc:
+            records = ()
+            self.history_status_var.set(f"读取分发历史失败：{exc}")
+        else:
+            self.history_status_var.set(
+                f"共 {len(records)} 条记录；仅保留包 ID、方向、状态与登记引用。"
+            )
+        self.history_tree.delete(*self.history_tree.get_children())
+        direction_labels = {"send": "发件", "receive": "收件"}
+        state_labels = {
+            "published": "已发布",
+            "decrypted": "已解密",
+            "registered": "已登记",
+            "failed": "失败",
+        }
+        for record in records:
+            self.history_tree.insert(
+                "",
+                "end",
+                values=(
+                    record.occurred_at,
+                    direction_labels.get(record.direction, record.direction),
+                    record.package_id,
+                    state_labels.get(record.state, record.state),
+                    (
+                        str(record.registration_id)
+                        if record.registration_id is not None
+                        else "—"
+                    ),
+                ),
+            )
+
+    def _export_aa_public_key(self) -> None:
+        if not self._system_exists:
+            messagebox.showinfo(
+                "没有属性权威系统",
+                "只有属性权威数据目录可以导出 AA 验签公钥。",
+                parent=self.top,
+            )
+            return
+        chosen = filedialog.asksaveasfilename(
+            parent=self.top,
+            title="导出 AA 验签公钥",
+            initialfile="aa-signing.pub.pem",
+            defaultextension=".pem",
+            filetypes=[("RSA 公钥 PEM", "*.pem"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "确认覆盖导出文件",
+            "目标文件已存在。是否替换该导出文件？",
+            parent=self.top,
+        ):
+            return
+
+        def task(_progress: ProgressCallback):
+            return self.authority.export_aa_signing_public_key(
+                target, overwrite=overwrite
+            )
+
+        def done(path) -> None:
+            self._refresh_system_state_sync(show_errors=True)
+            self.status_var.set(f"AA 验签公钥已导出：{path}")
+            messagebox.showinfo(
+                "导出完成",
+                "AA 验签公钥已导出，请通过独立可信渠道交给发送者，"
+                "并在导入时核对公钥指纹。",
+                parent=self.top,
+            )
+
+        self._run_operation("正在导出 AA 验签公钥…", task, done)
+
+    def _export_signed_public_parameters(self) -> None:
+        if not self._system_exists:
+            messagebox.showinfo(
+                "没有属性权威系统",
+                "只有属性权威数据目录可以签发已签名公开参数清单。",
+                parent=self.top,
+            )
+            return
+        chosen = filedialog.asksaveasfilename(
+            parent=self.top,
+            title="导出已签名公开参数",
+            initialfile="public-parameters.json",
+            defaultextension=".json",
+            filetypes=[("AA 签名公开参数清单", "*.json"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        target = Path(chosen)
+        overwrite = target.exists()
+        if overwrite and not messagebox.askyesno(
+            "确认覆盖导出文件",
+            "目标文件已存在。是否替换该导出文件？",
+            parent=self.top,
+        ):
+            return
+
+        def task(_progress: ProgressCallback):
+            return self.authority.export_signed_public_parameters(
+                target, overwrite=overwrite
             )
 
         def done(result) -> None:
-            self.status_var.set(f"解密完成：{result.output_path}")
+            self._refresh_system_state_sync(show_errors=True)
+            self.status_var.set(f"已签名公开参数已导出：{result.manifest_path}")
+            self._warn_audit(result)
             messagebox.showinfo(
-                "解密完成",
-                "文件解密并保存成功。\n\n"
-                f"保存位置：{result.output_path}\n"
-                f"已验证原文件名：{result.file_name}\n"
-                f"原文件大小：{result.original_size} 字节",
+                "导出完成",
+                "AA 已签名公开参数清单已导出。\n\n"
+                f"清单：{result.manifest_path}\n"
+                f"AA 签名者指纹：{result.signer_key_id}\n"
+                f"系统 ID：{result.system_id}\n\n"
+                "请另行使用“导出本机 AA 验签公钥”并独立交付 AA 公钥；"
+                "发送者必须先导入并核对 AA 公钥，再导入此清单。",
                 parent=self.top,
             )
-            self._warn_audit(result)
 
-        self._run_operation("正在解密领取文件…", task, done)
+        self._run_operation("正在签名并导出公开参数…", task, done)
+
+    def _import_signed_public_parameters(self) -> None:
+        if self._system_exists:
+            messagebox.showinfo(
+                "已有属性权威系统",
+                "当前数据目录已有 ABE 属性权威系统，不能降级为仅公开参数模式。",
+                parent=self.top,
+            )
+            return
+        chosen = filedialog.askopenfilename(
+            parent=self.top,
+            title="选择 AA 签名的公开参数清单（public-parameters.json）",
+            filetypes=[("AA 签名公开参数清单", "*.json"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        manifest_path = Path(chosen)
+        overwrite = (
+            self.authority.public_parameter_files_present()
+            or self.paths.abe_msk_path.exists()
+        )
+        if overwrite and not messagebox.askyesno(
+            "确认替换公开参数",
+            "当前数据目录已有公开参数或主私钥占位。导入将显式替换为已签名"
+            "公开参数清单，旧版未认证标记不会继续沿用。\n\n是否继续？",
+            parent=self.top,
+        ):
+            return
+
+        def task(_progress: ProgressCallback):
+            return self.authority.import_signed_public_parameters(
+                manifest_path,
+                overwrite=overwrite,
+            )
+
+        def done(context) -> None:
+            self._refresh_system_state_sync(show_errors=True)
+            self._refresh_trust_view()
+            self.status_var.set("AA 签名公开参数导入完成。")
+            messagebox.showinfo(
+                "导入完成",
+                "AA 签名清单验证通过，已导入为发送者公开参数。\n\n"
+                f"参数指纹：{context.params_id}\n"
+                f"属性字典版本：{context.schema.version}\n"
+                f"AA 签名者指纹：{context.signer_key_id}\n"
+                f"系统 ID：{context.system_id}",
+                parent=self.top,
+            )
+            self._warn_audit(context)
+
+        self._run_operation("正在验证并导入 AA 签名公开参数…", task, done)
 
     # ------------------------------------------------------- 设置与维护
 
@@ -1658,13 +2675,12 @@ class AbeWindow:
         )
         if not schema_path:
             return
-        overwrite = (
-            self.paths.abe_pk_path.exists() or self.paths.abe_schema_path.exists()
-        )
+        overwrite = self.authority.public_parameter_files_present()
         if overwrite and not messagebox.askyesno(
             "确认替换公开参数",
-            "当前数据目录已有公开参数或属性字典。导入将替换这些文件，"
-            "但不会生成或删除主私钥。\n\n是否继续？",
+            "当前数据目录已有公开参数、属性字典或已签名清单。旧版导入会替换"
+            "这些文件并移除已签名清单标记，但不会生成或删除主私钥。\n\n"
+            "旧版 pk.json/schema.json 不提供 AA 来源认证。是否继续？",
             parent=self.top,
         ):
             return
@@ -1680,13 +2696,15 @@ class AbeWindow:
             self._refresh_system_state_sync(show_errors=True)
             self.status_var.set("ABE 公开参数导入完成。")
             messagebox.showinfo(
-                "导入完成",
-                "已导入 ABE 公开参数，当前为发送者模式。\n\n"
+                "导入完成（旧版未认证）",
+                "已导入旧版未签名 ABE 公开参数，当前为发送者模式，"
+                "没有 AA 签名清单可用于认证参数来源。\n\n"
                 f"参数指纹：{result.params_id}\n"
                 f"属性字典版本：{result.schema.version}\n"
                 "本数据目录不包含主私钥，不能签发接收者密钥。",
                 parent=self.top,
             )
+            self._warn_audit(result)
 
         self._run_operation("正在导入 ABE 公开参数…", task, done)
 
@@ -1812,25 +2830,45 @@ class AbeWindow:
         )
         if not chosen:
             return
+        admin_password = self.admin_password_var.get() or None
+        if admin_password:
+            password_note = (
+                "当前“属性权威”页已填写管理员口令，恢复时会额外解锁并校验备份 msk。"
+            )
+        else:
+            password_note = (
+                "当前未填写管理员口令，恢复只做结构、公钥、字典和指纹检查，"
+                "不会校验 msk 口令。"
+            )
         if not messagebox.askyesno(
             "确认恢复",
-            "恢复只会替换当前尚未初始化的 ABE 数据。\n\n是否继续？",
+            "恢复只会替换当前尚未初始化的 ABE 数据。\n\n"
+            f"{password_note}\n\n是否继续？",
             parent=self.top,
         ):
             return
         backup_dir = Path(chosen)
 
         def task(_progress: ProgressCallback):
-            return self.authority.restore_from(backup_dir)
+            return self.authority.restore_from(
+                backup_dir,
+                admin_password=admin_password,
+            )
 
         def done(result) -> None:
             self._refresh_system_state_sync(show_errors=True)
             self.status_var.set("ABE 备份恢复完成。")
+            msk_note = (
+                "管理员口令验证：通过，主私钥参数指纹一致。"
+                if result.msk_verified
+                else "管理员口令验证：未执行（仅完成结构与指纹检查）。"
+            )
             messagebox.showinfo(
                 "恢复完成",
                 "ABE 备份已恢复。\n\n"
                 f"参数指纹：{result.context.params_id}\n"
-                f"属性字典版本：{result.context.schema.version}",
+                f"属性字典版本：{result.context.schema.version}\n"
+                f"{msk_note}",
                 parent=self.top,
             )
             self._warn_audit(result)

@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0 |
-| 日期 | 2026-12-20 |
-| 适用代码 | `campus-file-verify` 0.2.0（2026-12-20 工作树；Git 提交/标签待项目负责人完成） |
-| 依据 | [ABE 安全分发实现计划](abe-distribution-implementation-plan.md) §7–§8、[需求增补](abe-requirements-addendum.md) |
+| 文档版本 | v1.1（2026-12-21 增补 P0/P1-A） |
+| 日期 | 2026-12-20（基线）；2026-12-21（增补） |
+| 适用代码 | `campus-file-verify` 0.3.0（2026-12-21 工作树；Git 提交/标签待项目负责人完成） |
+| 依据 | [ABE 安全分发实现计划](abe-distribution-implementation-plan.md) §7–§8、[需求增补](abe-requirements-addendum.md)、P0/P1-A 审查修改计划 |
 | 执行结果 | [测试报告](abe-test-report.md)、[缺陷清单](abe-defect-list.md)、[性能 JSON](abe-performance-results.json) |
 
 ## 1. 测试目标与范围
@@ -28,7 +28,7 @@
 | 单元测试 | 配对、HashToG1、序列化、属性字典、MSP、图 4、混合加密/包格式、密钥文件、适配 | `tests/abe/test_pairing.py`、`test_schema.py`、`test_msp.py`、`test_kpabe.py`、`test_adaptation.py`、`test_hybrid_envelope.py`、`test_keyfiles_authority.py` |
 | 集成测试 | AA→签发→发布→列表→解密、矩阵、篡改、重启、备份恢复、发送者/接收者独立数据目录、CLI | `tests/abe/test_service_integration.py`、`test_service_authority.py`、`test_cli.py` |
 | 安全测试 | 无匹配属性、朴素密钥拼接、公开面泄漏扫描、统一错误、解析边界、临时文件、密钥保护 | `tests/abe/test_security_audit.py` 及既有负例测试 |
-| 界面测试 | 主窗口入口、四页签、后台线程完整流程、发布条件预览、公开列表字段、导入/导出密文包、发送者模式、公开参数导入、失败复位 | `tests/test_ui_smoke.py` |
+| 界面测试 | 主窗口入口、六页签、后台线程完整流程、发布条件预览、公开列表字段、导入/导出密文包、发送者模式、公开参数导入、失败复位；0.3.0 新增信任/签名/安全发送/关闭保护见 §10 | `tests/test_ui_smoke.py` |
 | 性能测试 | ABE 原语、A2BE 适配解密、10 MiB 服务层发布/解密、100 MiB 峰值内存 | `scripts/benchmark_abe.py`；结果 [abe-performance-results.json](abe-performance-results.json) |
 | 回归测试 | 原 FR-01～FR-07、界面和数据库 | `tests/test_crypto.py`、`test_database.py`、`test_services.py`、`test_ui_smoke.py`（原用例） |
 | 交付/复现测试 | requirements 文件在中文 Windows 上可被 pip 读取；锁定依赖在干净 venv 可安装 | `tests/test_packaging.py`、干净环境执行记录（见测试报告） |
@@ -122,7 +122,7 @@
 
 | 编号 | 界面场景 | 覆盖 |
 |---|---|---|
-| UI-01 | 主窗口“ABE 安全分发”入口和四个页签 | `test_main_window_opens_abe_window_with_four_tabs` |
+| UI-01 | 主窗口“ABE 安全分发”入口和六个页签 | `test_main_window_opens_abe_window_with_six_tabs` |
 | UI-02 | 初始化后状态、属性控件、签发记录、公开列表列 | `test_abe_initialized_window_builds_controls_and_public_list_columns` |
 | UI-03 | 后台完整流程：初始化→签发→发布→列表→导出→解密→导入 | `test_abe_window_full_background_workflow` |
 | UI-04 | 仅公开参数发送者模式 | `test_abe_window_public_only_sender_mode` |
@@ -208,3 +208,36 @@
 |---|---|---|
 | 7 | 安全/性能/回归完成，报告和缺陷清单 | 开发/测试（本仓库自动化） |
 | 8 | 用户手册、SRS 增补、设计/威胁模型、演示材料、最终检查 | 开发/文档；**非开发用户实测、Git 提交/标签、最终提交由项目负责人完成** |
+| 9 (0.3.0) | P0-01～P0-07、FR-20/FR-21 自动化；报告/文档更新；用户迁移和最终人工项 | 开发/自动化；**旧数据迁移、真实 ACL、独立用户实测、截图/PPT、最终 Git 标签由项目负责人完成** |
+
+## 10. 0.3.0/P0/P1-A 增补测试（2026-12-21）
+
+### 10.1 新增测试范围
+
+| 目标 | 主要测试文件/用例 | 覆盖 |
+|---|---|---|
+| P0-01 路径隔离 | `tests/abe/test_path_policy.py`、`test_backup_hardening.py` | 双向包含、密钥/数据库标记、符号链接/junction、Windows 大小写、动态/显式入口、已知备份目录 |
+| P0-02 原子 no-clobber | `tests/test_fileops.py`、既有包/密钥/输出覆盖拒绝回归 | 目标存在拒绝、显式覆盖、临时文件清理、跨进程竞争、文件锁互斥 |
+| P0-03 签名密钥保护 | `tests/test_key_protection.py`、`tests/test_keytool.py` | 加密 PEM、DPAPI 保管、缺失/保险库不可用不轮换、显式迁移/轮换、锁定/解锁、状态/导出、备份恢复 |
+| P0-04 AA 签名公开参数 | `tests/abe/test_signed_public_params.py`、UI/CLI 新增用例 | 未信任 AA 拒绝、篡改拒绝、已有系统拒绝、信任后导入、清单/系统绑定 |
+| P0-05 输出/备份/恢复/事务 | `test_fileops.py`、`test_service_integration.py` 第二遍失败、`test_backup_hardening.py`、`test_transactions.py` | staging、SQLite 快照、备份清单/篡改/错误口令、复制中断清理、恢复后回滚、公开参数失败回滚/启动恢复、旧备份兼容 |
+| P0-06 主窗口后台 | `tests/test_ui_smoke.py` | 登记/核对/安全发送后台、关闭保护、ABE 窗口完整流程/失败复位 |
+| P0-07 状态/审计/历史 | `test_signed_distribution.py`、`test_ui_smoke.py`、`tests/abe/test_cli.py` | 结构可解析≠认证、v1/未知/撤销/严格模式状态、审计/历史成功失败字段、包导入导出失败审计 |
+| FR-20 发送者签名 | `test_signed_distribution.py`、`test_package_signature.py`、UI/CLI 签名/信任测试 | v2 绑定头/ABE/清单、未知/撤销/严格模式、公开显示名、v1 兼容、签名格式错配拒绝 |
+| FR-21 登记闭环 | `test_signed_distribution.py`、`tests/test_ui_smoke.py`、CLI 签名发布测试 | 来源登记引用、历史/登记联动、UI 安全发送/收件登记/主窗口刷新 |
+| 回归 | 原 221 项及全量测试 | 0.2.0 基线保持通过；ABE DB v1→v2 迁移、原 app.db 不变、旧 v1/备份兼容 |
+
+### 10.2 执行环境与方法
+
+- 项目 `.venv`：Python 3.12.3、Windows 11 x64、`pytest 9.2.0`；全量命令 `python -m pytest -q`。
+- 干净 venv：全新 venv 按 `requirements.lock` 安装，`pip check` 后运行同样的全量命令。
+- 性能：`python scripts/benchmark_abe.py --iterations 5 --memory-mib 100 --json docs/abe-performance-results.json`；原登记/核对基线 `python scripts/benchmark_verification.py`。
+- 故障注入：在测试中模拟第二遍解密抛出、备份复制中断、恢复后上下文加载失败、公开参数组第二文件失败、跨进程文件锁竞争、模板/清单篡改。
+- 不纳入本轮：P1-B/P2/P3、真实 Windows ACL、非开发人员用户手册实测、界面点击 NFR-01、抗恶意备份重算哈希的签名认证。
+
+### 10.3 0.3.0 验收/退出准则补充
+
+- 新测试与本轮回归全量通过；0.2.0 的 221 项基线不被删除或弱化（为故意版本/界面变化更新的断言必须保留原验证目标并记录）。
+- 数据库 user_version 2、旧 v1 包/旧备份兼容用例通过；不得自动修改用户数据目录、真实密钥或 `demo-data/`。
+- 0.3.0 新增的信任、签名、路径、事务、后台任务必须有对应用例和未解决风险记录。
+- `docs/abe-p0-p1a-implementation-report.md` 列出逐项源码/测试/环境/结果/残余；仍待人工项列入 [0.3.0 用户待办](../0.3.0_用户待办事项.md)。

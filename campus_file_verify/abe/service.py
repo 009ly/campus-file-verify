@@ -6,16 +6,18 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..crypto import sha256_bytes
+from ..fileops import atomic_copy_file, atomic_output
+from ..path_safety import PathPolicyError, is_within
+from ..signing import Signer
 from ..timeutil import format_timestamp
-from . import envelope, hybrid, kpabe
+from . import envelope, hybrid, kpabe, package_signature
+from .directories import DistributionConfig
 from .adaptation import (
     RecipientKey,
     decrypt_recipient_blocks,
@@ -30,10 +32,12 @@ from .errors import (
     ABEFileError,
     ABEHybridError,
     ABEKeyFileError,
+    ABEPackageSignatureError,
     ABEServiceError,
     ABEStoreError,
     ABEValidationError,
     PolicyNotSatisfiedError,
+    UntrustedSignerError,
 )
 from .kpabe import PublicKey
 from .pairing import RandomBelow, random_gt
@@ -43,7 +47,9 @@ from .store import (
     RESULT_PARAMETER_ERROR,
     RESULT_SUCCESS,
     AbeStore,
+    TrustedSignerRecord,
 )
+from .trust import register_trusted_public_key
 
 ProgressCallback = Callable[[str, int, int], None]
 
@@ -60,12 +66,27 @@ class PackageInfo:
     required_attribute_names: tuple[str, ...]
     schema_version: int
     params_id: str
+    envelope_version: int = 1
 
 
 @dataclass(frozen=True, slots=True)
 class DistributionListing:
     packages: tuple[PackageInfo, ...]
     skipped_count: int = 0
+    audit_saved: bool = True
+    audit_error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PackageImportResult:
+    package: PackageInfo
+    audit_saved: bool = True
+    audit_error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PackageExportResult:
+    path: Path
     audit_saved: bool = True
     audit_error: str = ""
 
@@ -78,8 +99,14 @@ class PublishResult:
     required_attribute_names: tuple[str, ...]
     params_id: str
     schema_version: int
+    original_file_name: str = ""
+    envelope_version: int = 1
+    signer_key_id: str = ""
+    source_registration_id: int | None = None
     audit_saved: bool = True
     audit_error: str = ""
+    history_saved: bool = True
+    history_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +118,15 @@ class DecryptResult:
     package_id: str
     schema_version: int
     params_id: str
+    envelope_version: int = 1
+    public_file_name: str = ""
+    signature_status: str = "unsigned"
+    signer_key_id: str = ""
+    signer_public_key_pem: str = ""
     audit_saved: bool = True
     audit_error: str = ""
+    history_saved: bool = True
+    history_error: str = ""
 
 
 def _emit(progress: ProgressCallback | None, stage: str, done: int, total: int) -> None:
@@ -154,6 +188,7 @@ def package_info_from_header(
         required_attribute_names=header.required_attribute_names,
         schema_version=header.schema_version,
         params_id=header.params_id,
+        envelope_version=header.version,
     )
 
 
@@ -183,35 +218,17 @@ def _copy_package_atomic(
     *,
     overwrite: bool,
 ) -> Path:
-    """同目录临时文件 + fsync + os.replace，确保导入/导出不产生半包。"""
+    """同目录临时文件 + fsync + 原子无覆盖提交，确保导入/导出不产生半包。"""
     if target.exists() and not overwrite:
         raise ABEFileError("目标密文包已存在，拒绝覆盖。")
     if not target.parent.is_dir():
         raise ABEFileError("目标目录不存在。")
-    fd, temp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    temp_path = Path(temp_name)
     try:
-        with source.open("rb") as src_handle, os.fdopen(fd, "wb") as dst_handle:
-            shutil.copyfileobj(src_handle, dst_handle, length=4 * 1024 * 1024)
-            dst_handle.flush()
-            os.fsync(dst_handle.fileno())
-        if target.exists() and not overwrite:
-            raise ABEFileError("目标密文包已存在，拒绝覆盖。")
-        os.replace(temp_path, target)
-    except ABEFileError:
-        temp_path.unlink(missing_ok=True)
-        raise
+        return atomic_copy_file(source, target, overwrite=overwrite)
+    except FileExistsError as exc:
+        raise ABEFileError("目标密文包已存在，拒绝覆盖。") from exc
     except OSError as exc:
-        temp_path.unlink(missing_ok=True)
         raise ABEFileError("写入密文包失败，请检查目录权限和磁盘空间。") from exc
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
-    return target
 
 
 def import_package_file(
@@ -267,8 +284,15 @@ def publish_package(
     created_at: str | None = None,
     confirm_all_unrestricted: bool = False,
     progress: ProgressCallback | None = None,
+    signer: Signer | None = None,
+    public_display_name: str | None = None,
 ) -> PublishResult:
-    """把本地文件按发送条件加密为原子发布的 ``.cfvabe`` 密文包。"""
+    """把本地文件按发送条件加密为原子发布的 ``.cfvabe`` 密文包。
+
+    提供 ``signer`` 时生成 v2 发送者签名包：清单带 RSA-PSS-SHA256 签名，并
+    绑定公开头摘要、ABE 密文摘要、参数/字典标识与文件清单；未提供时保持
+    旧版 v1 未签名行为，供既有调用和兼容性测试使用。
+    """
     if not isinstance(public_key, PublicKey):
         raise ABEValidationError("公钥类型错误。")
     if not isinstance(schema, AttributeSchema):
@@ -290,6 +314,17 @@ def publish_package(
     if target.exists():
         raise ABEFileError("同名密文包已存在，拒绝覆盖。")
     file_name = hybrid.sanitize_file_name(source.name)
+    if public_display_name is not None:
+        if signer is None:
+            raise ABEValidationError("只有 v2 签名包支持自定义公开显示名。")
+        requested_name = str(public_display_name).strip()
+        public_file_name = (
+            hybrid.sanitize_file_name(requested_name)
+            if requested_name
+            else file_name
+        )
+    else:
+        public_file_name = file_name
 
     _emit(progress, "正在计算文件摘要", 0, 1)
     try:
@@ -301,13 +336,21 @@ def publish_package(
     _emit(progress, "正在计算文件摘要", 1, 1)
 
     timestamp = created_at or format_timestamp()
-    manifest = hybrid.build_manifest(
+    base_manifest = hybrid.build_manifest(
         file_name=file_name,
         original_size=original_size,
         file_sha256_hex=file_digest,
         plan=plan,
         created_at=timestamp,
     )
+    if signer is not None:
+        manifest = package_signature.build_signed_manifest_skeleton(
+            base_manifest,
+            schema_sha256=sha256_bytes(schema.to_json_bytes()),
+            signer=signer,
+        )
+    else:
+        manifest = base_manifest
     manifest_ciphertext_length = hybrid.manifest_ciphertext_length(manifest)
 
     message = random_gt(rng)
@@ -333,13 +376,22 @@ def publish_package(
         params_id=params_id,
         schema_version=schema.version,
         package_id=pid.hex(),
-        file_name=file_name,
+        file_name=public_file_name,
         required_attribute_names=selection.restricted_names,
         abe_ciphertext=abe_range,
         encrypted_manifest=manifest_range,
         file_chunks=file_range,
+        version=(envelope.SIGNED_ENVELOPE_VERSION if signer is not None else 1),
     )
     header_digest = envelope.compute_header_digest(header.to_bytes())
+    if signer is not None:
+        manifest = package_signature.finalize_signed_manifest(
+            manifest,
+            signer=signer,
+            header=header,
+            header_digest=header_digest,
+            abe_ciphertext_sha256=sha256_bytes(abe_bytes),
+        )
     manifest_ciphertext = hybrid.encrypt_manifest(
         manifest,
         manifest_key,
@@ -386,6 +438,9 @@ def publish_package(
         required_attribute_names=header.required_attribute_names,
         params_id=header.params_id,
         schema_version=header.schema_version,
+        original_file_name=file_name,
+        envelope_version=header.version,
+        signer_key_id=(signer.key_id if signer is not None else ""),
     )
 
 
@@ -414,16 +469,33 @@ def decrypt_package(
     output_path: str | Path,
     *,
     progress: ProgressCallback | None = None,
+    forbidden_output_dirs: Iterable[str | Path] = (),
+    trusted_signer_ids: Iterable[str] = (),
+    revoked_signer_ids: Iterable[str] = (),
+    allow_untrusted_signer: bool = False,
+    require_signed: bool = False,
 ) -> DecryptResult:
     """解密密文包，验证完整后才写入用户选择的新文件。
 
     解密失败统一使用不泄露策略值的错误文本；参数/版本不匹配与输出文件
-    冲突除外，前者帮助用户更新密钥，后者是本地文件系统提示。
+    冲突除外，前者帮助用户更新密钥，后者是本地文件系统提示。明文写入
+    临时 staging 文件，完整认证并刷盘后才原子发布到最终输出路径；默认
+    拒绝覆盖已有文件。调用方可用 ``forbidden_output_dirs`` 禁止把明文写入
+    公开分发目录或本地私钥/AA 数据目录。
     """
     if not isinstance(recipient_key, RecipientKey):
         raise ABEValidationError("接收者密钥类型错误。")
     package = _require_file(package_path, "密文包")
     output = _prepare_output_path(output_path)
+    for directory in forbidden_output_dirs:
+        try:
+            if is_within(output, directory):
+                raise ABEFileError(
+                    "不支持把解密明文写入分发目录、ABE 数据目录或签名私钥目录；"
+                    "请选择本地受保护的其他位置。"
+                )
+        except PathPolicyError as exc:
+            raise ABEFileError(f"无法验证输出位置安全性：{exc}") from exc
 
     try:
         parsed = envelope.read_header(package)
@@ -476,6 +548,56 @@ def decrypt_package(
     if header.file_chunks.length != plan.ciphertext_size:
         raise _decrypt_failure("integrity")
 
+    trusted_ids = {item for item in trusted_signer_ids if isinstance(item, str)}
+    revoked_ids = {item for item in revoked_signer_ids if isinstance(item, str)}
+    signature_status = "unsigned"
+    signer_key_id = ""
+    signer_public_key_pem = ""
+    if header.version == 1:
+        if manifest.get("version") != hybrid.MANIFEST_FORMAT_VERSION:
+            raise _decrypt_failure("integrity")
+        if manifest.get("file_name") != header.file_name:
+            raise _decrypt_failure("integrity")
+        if require_signed:
+            raise ABEDecryptError(
+                "当前为严格签名模式，该密文包是未签名的旧版 v1 格式，拒绝解密。",
+                category="unsigned_package",
+            )
+    elif header.version == 2:
+        try:
+            signer = package_signature.verify_package_signature(
+                manifest,
+                header=header,
+                header_digest=parsed.header_digest,
+                abe_ciphertext_sha256=sha256_bytes(abe_bytes),
+            )
+        except (ABEPackageSignatureError, ABEValidationError, ABEHybridError) as exc:
+            raise ABEDecryptError(
+                "密文包发送者签名验证失败，拒绝解密。",
+                category="signature_invalid",
+            ) from exc
+        signer_key_id = signer.key_id
+        signer_public_key_pem = signer.public_key_pem
+        if signer_key_id in revoked_ids:
+            raise ABEDecryptError(
+                "密文包发送者公钥已被本地撤销信任，拒绝解密。",
+                category="signer_revoked",
+            )
+        if signer_key_id in trusted_ids:
+            signature_status = "trusted"
+        elif allow_untrusted_signer:
+            if require_signed:
+                raise ABEDecryptError(
+                    "严格签名模式已开启：发送者公钥未登记为可信联系人，"
+                    "不允许以“未曾信任”状态继续解密。",
+                    category="signer_untrusted",
+                )
+            signature_status = "untrusted"
+        else:
+            raise UntrustedSignerError(signer_key_id, signer_public_key_pem)
+    else:  # pragma: no cover - 公开头构造已限制版本
+        raise _decrypt_failure("invalid_package")
+
     def verify_progress(done: int, total: int) -> None:
         _emit(progress, "正在验证密文完整性", done, total)
 
@@ -500,11 +622,12 @@ def decrypt_package(
     except (ABEHybridError, ABEValidationError, OSError) as exc:
         raise _decrypt_failure("integrity") from exc
 
-    # 第二遍：验证（到第一遍为止）已经通过，才在用户选定位置写出明文。
-    created = False
+    # 第二遍：第一遍验证通过后才写入同目录 staging 临时文件；只有完整解密、
+    # fsync 和最终 no-clobber 提交都成功，用户目标路径才出现完整明文。
     try:
-        with package.open("rb") as source_stream, output.open("xb") as sink:
-            created = True
+        with package.open("rb") as source_stream, atomic_output(
+            output, overwrite=False
+        ) as sink:
             source_stream.seek(parsed.payload_offset + header.file_chunks.offset)
             hybrid.decrypt_file_chunks_to_stream(
                 source_stream,
@@ -519,18 +642,8 @@ def decrypt_package(
     except FileExistsError as exc:
         raise ABEFileError("输出文件已存在，为避免覆盖请另选保存位置。") from exc
     except (ABEHybridError, ABEValidationError):
-        if created:
-            try:
-                output.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise _decrypt_failure("integrity")
     except OSError as exc:
-        if created:
-            try:
-                output.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise ABEFileError("保存解密文件失败，请检查输出目录权限和磁盘空间。") from exc
 
     return DecryptResult(
@@ -541,6 +654,11 @@ def decrypt_package(
         package_id=header.package_id,
         schema_version=header.schema_version,
         params_id=header.params_id,
+        envelope_version=header.version,
+        public_file_name=header.file_name,
+        signature_status=signature_status,
+        signer_key_id=signer_key_id,
+        signer_public_key_pem=signer_public_key_pem,
     )
 
 
@@ -552,29 +670,64 @@ class AbeService:
         paths: Any,
         store: AbeStore,
         authority: AbeAuthority,
+        *,
+        signer_provider: Callable[[], Signer] | None = None,
     ) -> None:
         self.paths = paths
         self.store = store
         self.authority = authority
+        self.signer_provider = signer_provider
+        self.directories = DistributionConfig(paths, store)
 
     def public_context(self) -> AbePublicContext:
         return self.authority.load_public_context()
 
     def get_distribution_directory(self) -> Path:
-        stored = self.store.get_setting("distribution_dir")
-        if stored:
-            return Path(stored)
-        return self.paths.distribution_dir
+        try:
+            return self.directories.effective_directory()
+        except PathPolicyError as exc:
+            raise ABEFileError(str(exc)) from exc
 
     def set_distribution_directory(self, directory: str | Path) -> Path:
         target = _require_directory(directory, "分发目录")
-        self.store.set_setting("distribution_dir", str(target))
-        return target
+        try:
+            return self.directories.validate_for_setting(target)
+        except PathPolicyError as exc:
+            raise ABEFileError(str(exc)) from exc
 
-    def _distribution_directory(self, supplied: str | Path | None) -> Path:
-        if supplied is not None:
-            return Path(supplied)
-        return self.get_distribution_directory()
+    def import_trusted_public_key(
+        self,
+        public_key_path: str | Path,
+        *,
+        role: str,
+        label: str = "",
+    ) -> TrustedSignerRecord:
+        """导入经用户显式核对的 AA 或发送者签名公钥。"""
+        record = register_trusted_public_key(
+            self.store,
+            role=role,
+            path=public_key_path,
+            label=label,
+        )
+        self._audit_success("trust_import")
+        return record
+
+    def list_trusted_public_keys(
+        self, *, role: str | None = None
+    ) -> tuple[TrustedSignerRecord, ...]:
+        return self.store.list_trusted_signers(role=role)
+
+    def revoke_trusted_public_key(self, key_id: str, *, role: str) -> None:
+        self.store.set_trusted_signer_status(key_id, role=role, status="revoked")
+        self._audit_success("trust_import")
+
+    def _distribution_directory(
+        self, supplied: str | Path | None = None
+    ) -> Path:
+        try:
+            return self.directories.effective_directory(supplied)
+        except PathPolicyError as exc:
+            raise ABEFileError(str(exc)) from exc
 
     def _audit_success(self, event_type: str, package_id: str = "") -> tuple[bool, str]:
         try:
@@ -586,6 +739,62 @@ class AbeService:
             return True, ""
         except ABEStoreError as exc:
             return False, str(exc)
+
+    def _record_history(
+        self,
+        *,
+        direction: str,
+        package_id: str,
+        state: str,
+        registration_id: int | None = None,
+        error_category: str = "",
+    ) -> tuple[bool, str]:
+        try:
+            self.store.add_distribution_history(
+                direction=direction,
+                package_id=package_id,
+                state=state,
+                registration_id=registration_id,
+                error_category=error_category,
+            )
+            return True, ""
+        except ABEStoreError as exc:
+            return False, str(exc)
+
+    def require_signed_packages(self) -> bool:
+        """是否启用严格签名模式（拒绝旧版未签名包与未信任签名者）。"""
+        return self.store.get_setting("require_signed_packages") == "1"
+
+    def set_require_signed_packages(self, required: bool) -> tuple[bool, str]:
+        self.store.set_setting(
+            "require_signed_packages",
+            "1" if required else "0",
+        )
+        return self._audit_success("settings")
+
+    def record_received_registration(
+        self,
+        package_id: str,
+        registration_id: int,
+    ) -> tuple[bool, str]:
+        """登记成功后追加本地收件历史；返回日志保存状态供界面独立提示。"""
+        return self._record_history(
+            direction="receive",
+            package_id=package_id,
+            state="registered",
+            registration_id=registration_id,
+        )
+
+    def list_distribution_history(
+        self,
+        *,
+        direction: str | None = None,
+        limit: int = 200,
+    ):
+        return self.store.list_distribution_history(
+            direction=direction,
+            limit=limit,
+        )
 
     def _audit_exception(
         self,
@@ -623,7 +832,15 @@ class AbeService:
         created_at: str | None = None,
         confirm_all_unrestricted: bool = False,
         progress: ProgressCallback | None = None,
+        source_registration_id: int | None = None,
+        public_display_name: str | None = None,
     ) -> PublishResult:
+        if source_registration_id is not None and (
+            not isinstance(source_registration_id, int)
+            or isinstance(source_registration_id, bool)
+            or source_registration_id < 1
+        ):
+            raise ABEServiceError("来源登记编号必须是正整数或为空。")
         try:
             pid = _validate_package_id(package_id)
         except Exception as exc:
@@ -635,6 +852,9 @@ class AbeService:
         try:
             context = self.authority.load_public_context()
             distribution = self._distribution_directory(distribution_dir)
+            signer = (
+                self.signer_provider() if self.signer_provider is not None else None
+            )
             result = publish_package(
                 source_path,
                 context.public_key,
@@ -646,6 +866,8 @@ class AbeService:
                 created_at=created_at,
                 confirm_all_unrestricted=confirm_all_unrestricted,
                 progress=progress,
+                signer=signer,
+                public_display_name=public_display_name,
             )
         except Exception as exc:
             self._audit_exception(
@@ -655,8 +877,21 @@ class AbeService:
                 operation="publish",
             )
             raise
+        history_saved, history_error = self._record_history(
+            direction="send",
+            package_id=result.package_id,
+            state="published",
+            registration_id=source_registration_id,
+        )
         audit_saved, audit_error = self._audit_success("publish", result.package_id)
-        return replace(result, audit_saved=audit_saved, audit_error=audit_error)
+        return replace(
+            result,
+            source_registration_id=source_registration_id,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+            history_saved=history_saved,
+            history_error=history_error,
+        )
 
     def list_packages(
         self,
@@ -677,12 +912,30 @@ class AbeService:
         distribution_dir: str | Path | None = None,
         *,
         overwrite: bool = False,
-    ) -> PackageInfo:
-        distribution = self._distribution_directory(distribution_dir)
-        return import_package_file(
-            source_path,
-            distribution,
-            overwrite=overwrite,
+    ) -> PackageImportResult:
+        try:
+            distribution = self._distribution_directory(distribution_dir)
+            package = import_package_file(
+                source_path,
+                distribution,
+                overwrite=overwrite,
+            )
+        except Exception as exc:
+            self._audit_exception(
+                "package_import",
+                self._peek_package_id(source_path),
+                exc,
+                operation="package_import",
+            )
+            raise
+        audit_saved, audit_error = self._audit_success(
+            "package_import",
+            package.package_id,
+        )
+        return PackageImportResult(
+            package=package,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
         )
 
     def export_package(
@@ -691,11 +944,30 @@ class AbeService:
         destination_path: str | Path,
         *,
         overwrite: bool = False,
-    ) -> Path:
-        return export_package_file(
-            package_path,
-            destination_path,
-            overwrite=overwrite,
+    ) -> PackageExportResult:
+        package_id = self._peek_package_id(package_path)
+        try:
+            path = export_package_file(
+                package_path,
+                destination_path,
+                overwrite=overwrite,
+            )
+        except Exception as exc:
+            self._audit_exception(
+                "package_export",
+                package_id,
+                exc,
+                operation="package_export",
+            )
+            raise
+        audit_saved, audit_error = self._audit_success(
+            "package_export",
+            package_id,
+        )
+        return PackageExportResult(
+            path=path,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
         )
 
     def decrypt(
@@ -705,13 +977,38 @@ class AbeService:
         output_path: str | Path,
         *,
         progress: ProgressCallback | None = None,
+        allow_untrusted_signer: bool = False,
+        require_signed: bool | None = None,
     ) -> DecryptResult:
         try:
+            if require_signed is None:
+                require_signed = self.require_signed_packages()
+            distribution = self._distribution_directory()
+            signer_records = self.store.list_trusted_signers(role="sender")
+            trusted_ids = {
+                record.key_id
+                for record in signer_records
+                if record.status == "trusted"
+            }
+            revoked_ids = {
+                record.key_id
+                for record in signer_records
+                if record.status == "revoked"
+            }
             result = decrypt_package(
                 package_path,
                 recipient_key,
                 output_path,
                 progress=progress,
+                forbidden_output_dirs=(
+                    distribution,
+                    self.paths.abe_data_dir,
+                    self.paths.keys_dir,
+                ),
+                trusted_signer_ids=trusted_ids,
+                revoked_signer_ids=revoked_ids,
+                allow_untrusted_signer=allow_untrusted_signer,
+                require_signed=require_signed,
             )
         except Exception as exc:
             package_id = self._peek_package_id(package_path)
@@ -722,8 +1019,19 @@ class AbeService:
                 operation="decrypt",
             )
             raise
+        history_saved, history_error = self._record_history(
+            direction="receive",
+            package_id=result.package_id,
+            state="decrypted",
+        )
         audit_saved, audit_error = self._audit_success("decrypt", result.package_id)
-        return replace(result, audit_saved=audit_saved, audit_error=audit_error)
+        return replace(
+            result,
+            audit_saved=audit_saved,
+            audit_error=audit_error,
+            history_saved=history_saved,
+            history_error=history_error,
+        )
 
 
 def _classify_error(exc: Exception, *, operation: str) -> tuple[str, str]:
@@ -764,6 +1072,8 @@ __all__ = [
     "ProgressCallback",
     "PackageInfo",
     "DistributionListing",
+    "PackageImportResult",
+    "PackageExportResult",
     "PublishResult",
     "DecryptResult",
     "package_info_from_header",

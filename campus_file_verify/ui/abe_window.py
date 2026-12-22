@@ -81,6 +81,7 @@ class AbeWindow:
         self._recipient_no_value_label = _NO_VALUE_BASE
         self._package_by_iid: dict[str, Any] = {}
         self._trust_records_by_iid: dict[str, Any] = {}
+        self._signed_buttons_narrow: bool | None = None
         self._all_buttons: list[ttk.Button] = []
         self._progress_queue: queue_module.Queue | None = None
         self._operation_on_success: Callable[[Any], None] | None = None
@@ -155,6 +156,60 @@ class AbeWindow:
         scroll.grid(row=0, column=0, sticky="nsew")
         self.notebook.add(page, text=title)
         return scroll.body
+
+    def _clamped_wrap_label(
+        self,
+        parent: tk.Misc,
+        *,
+        max_pixels: int,
+        text: str | None = None,
+        textvariable: tk.StringVar | None = None,
+        style: str = "Muted.TLabel",
+    ) -> ttk.Label:
+        """宽屏保持原折行上限，窄窗口按实际可用宽度收敛，避免横向裁切。"""
+        options: dict[str, Any] = {
+            "style": style,
+            "justify": "left",
+            "wraplength": theme.dp(self.top, 400),
+            "width": 1,
+        }
+        if text is not None:
+            options["text"] = text
+        if textvariable is not None:
+            options["textvariable"] = textvariable
+        label = ttk.Label(parent, **options)
+
+        def _resize(event: tk.Event, widget: ttk.Label = label) -> None:
+            width = max(1, min(event.width, max_pixels))
+            if str(widget.cget("wraplength")) != str(width):
+                widget.configure(wraplength=width)
+
+        label.bind("<Configure>", _resize)
+        return label
+
+    def _layout_signed_buttons(self, available_width: int) -> None:
+        """窄窗口下把 AA 公开参数按钮折成两行，避免第三个按钮被裁切。"""
+        buttons = (
+            self.export_aa_public_button,
+            self.export_signed_params_button,
+            self.import_signed_params_button,
+        )
+        gap = theme.dp(self.top, 8)
+        required = sum(button.winfo_reqwidth() for button in buttons) + gap * 2
+        narrow = available_width < required
+        if narrow == self._signed_buttons_narrow:
+            return
+        self._signed_buttons_narrow = narrow
+        for button in buttons:
+            button.grid_forget()
+        if narrow:
+            buttons[0].grid(row=0, column=0)
+            buttons[1].grid(row=0, column=1, padx=(gap, 0))
+            buttons[2].grid(row=1, column=0, pady=(gap, 0))
+        else:
+            buttons[0].grid(row=0, column=0)
+            buttons[1].grid(row=0, column=1, padx=(gap, 0))
+            buttons[2].grid(row=0, column=2, padx=(gap, 0))
 
     def _build_ui(self) -> None:
         self.shell = AppShell(self.top, "ABE 安全分发 / 属性权威")
@@ -721,8 +776,10 @@ class AbeWindow:
 
         info = ttk.Frame(tab)
         info.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(
+        info.grid_columnconfigure(0, weight=1)
+        self.trust_info_label = self._clamped_wrap_label(
             info,
+            max_pixels=920,
             text=(
                 "本页只管理公开验签公钥：AA 公钥用于验证已签名公开参数，发送者公钥"
                 "用于验证 v2 密文包，接收者签收公钥用于验证 .cfvreceipt 回执。"
@@ -730,16 +787,15 @@ class AbeWindow:
                 "自述的公钥。"
             ),
             style="DialogMeta.TLabel",
-            wraplength=920,
-            justify="left",
-        ).grid(row=0, column=0, sticky="w")
-        ttk.Label(
+        )
+        self.trust_info_label.grid(row=0, column=0, sticky="ew")
+        self.trust_fingerprint_label = self._clamped_wrap_label(
             info,
+            max_pixels=920,
             textvariable=self.settings_trust_var,
             style="Muted.Card.TLabel",
-            wraplength=920,
-            justify="left",
-        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        )
+        self.trust_fingerprint_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
         tree_card = ttk.LabelFrame(tab, text=" 已登记可信公钥 ", padding=theme.dp(self.top, 24))
         tree_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
@@ -847,34 +903,43 @@ class AbeWindow:
 
         signed_card = ttk.LabelFrame(tab, text=" AA 公开参数签名与导入 ", padding=theme.dp(self.top, 24))
         signed_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        signed_card.grid_columnconfigure(0, weight=1)
+        signed_buttons = ttk.Frame(signed_card, style="Card.TFrame")
+        signed_buttons.grid(row=0, column=0, sticky="ew")
         self.export_aa_public_button = ttk.Button(
-            signed_card,
+            signed_buttons,
             text="导出本机 AA 验签公钥…",
             command=self._export_aa_public_key,
         )
         self.export_aa_public_button.grid(row=0, column=0)
         self.export_signed_params_button = ttk.Button(
-            signed_card,
+            signed_buttons,
             text="导出已签名公开参数…",
             command=self._export_signed_public_parameters,
         )
         self.export_signed_params_button.grid(row=0, column=1, padx=(8, 0))
         self.import_signed_params_button = ttk.Button(
-            signed_card,
+            signed_buttons,
             text="导入已签名公开参数…",
             command=self._import_signed_public_parameters,
         )
         self.import_signed_params_button.grid(row=0, column=2, padx=(8, 0))
-        ttk.Label(
+        signed_buttons.bind(
+            "<Configure>",
+            lambda event: self._layout_signed_buttons(event.width),
+        )
+        self.trust_signed_flow_label = self._clamped_wrap_label(
             signed_card,
+            max_pixels=900,
             text=(
                 "发送者端流程：先导入 AA 验签公钥并核对指纹，再导入 public-parameters.json。"
                 "仅拥有 pk.json/schema.json 的旧数据目录仍可使用，但会明确标为旧版未认证。"
             ),
             style="Muted.Card.TLabel",
-            wraplength=900,
-            justify="left",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        )
+        self.trust_signed_flow_label.grid(
+            row=1, column=0, sticky="ew", pady=(8, 0)
+        )
 
     # ----------------------------------------------------------- 分发历史
 

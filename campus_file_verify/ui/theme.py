@@ -150,7 +150,8 @@ def _install_surface_elements(root: tk.Misc, style: ttk.Style) -> None:
                 picture = _rounded_image(root, radius, *colors, **flags)
                 retained.append(picture)
                 options.append((state, picture))
-            slice_size = dp(root, radius + 4)
+            # 保留可拉伸中心：零宽/负宽中心在部分缩放下会触发 ttk 布局循环。
+            slice_size = dp(root, radius)
             style.element_create(element_name, "image", default, *options,
                                  border=slice_size, padding=(dp(root, radius), dp(root, 1)),
                                  sticky="nsew")
@@ -223,7 +224,7 @@ def _install_surface_elements(root: tk.Misc, style: ttk.Style) -> None:
     if panel_name not in images:
         panel = _rounded_image(root, CARD_RADIUS, CARD, BORDER, shadow=True)
         style.element_create(panel_name, "image", panel,
-                             border=dp(root, CARD_RADIUS + 4),
+                             border=dp(root, CARD_RADIUS),
                              padding=(dp(root, 2), dp(root, 2)), sticky="nsew")
         images[panel_name] = [panel]
     style.layout("Panel.TFrame", [(panel_name, {"sticky": "nsew"})])

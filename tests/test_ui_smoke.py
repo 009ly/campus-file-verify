@@ -193,8 +193,8 @@ def test_abe_initialized_window_builds_controls_and_public_list_columns(
     assert window.init_button.instate(["disabled"])
     assert not window.sender_publish_button.instate(["disabled"])
 
-    # 620px 最小窗口下，可信公钥导入说明必须位于按钮下方且不超过内容宽度，
-    # 否则 200% DPI 时这列说明会被滚动区域裁切。
+    # 620px 最小窗口下，可信公钥导入说明必须位于按钮下方且不超过内容宽度；
+    # 三处长说明也必须保持响应式折行，避免较低 DPI 时被滚动区域裁切。
     import_note = window.trust_import_note
     assert int(import_note.grid_info()["row"]) == 1
     minimum_width = window.top.minsize()[0]
@@ -204,6 +204,16 @@ def test_abe_initialized_window_builds_controls_and_public_list_columns(
         - theme.dp(tk_root, 16)
     )
     assert import_note.master.winfo_reqwidth() <= available_width
+    for label in (
+        window.trust_info_label,
+        window.trust_fingerprint_label,
+        window.trust_signed_flow_label,
+    ):
+        assert label.bind("<Configure>")
+    window._layout_signed_buttons(theme.dp(tk_root, 400))
+    assert int(window.import_signed_params_button.grid_info()["row"]) == 1
+    window._layout_signed_buttons(theme.dp(tk_root, 1200))
+    assert int(window.import_signed_params_button.grid_info()["row"]) == 0
 
     package = PackageInfo(
         path=Path("demo.cfvabe"),

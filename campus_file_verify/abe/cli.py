@@ -26,6 +26,7 @@ import getpass
 import sys
 from pathlib import Path
 
+from ..cli_io import configure_utf8_stdio
 from ..config import AppPaths
 from ..errors import AppError
 from . import keyfiles
@@ -652,6 +653,7 @@ def _run_receipt_list(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:

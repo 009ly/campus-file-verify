@@ -51,7 +51,7 @@ jobs:
       - name: Build Windows executables
         shell: pwsh
         run: ./scripts/build_windows.ps1 -Clean
-      - name: Smoke test packaged executables
+      - name: Smoke test packaged executables (UTF-8 redirected output)
         shell: pwsh
         run: ./scripts/smoke_test_windows.ps1
       - name: Upload Windows executables

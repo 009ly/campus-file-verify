@@ -10,6 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from .cli_io import configure_utf8_stdio
 from .credential_service import CredentialService
 from .errors import AppError
 
@@ -158,6 +159,7 @@ def _verify(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     args = _build_parser().parse_args(argv)
     if args.command == "issue":
         return _issue(args)

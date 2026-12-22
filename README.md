@@ -12,7 +12,7 @@
 - **FR-23 数字签收回执**：新增严格规范 JSON 的 `.cfvreceipt`，使用接收者本地 RSA-PSS 密钥签名，绑定包 ID、原文件摘要、发送者/接收者公钥指纹、签收结果与回执编号；接收者主动生成、发送者独立导入核对并更新本地签收状态。回执不携带接收者公钥、不自动发送、不证明已阅读或可信时间戳，也不默认公开接收者身份。
 - **FR-24 独立离线验证凭证**：新增严格规范 JSON 的 `.cfvverify`，绑定文件名、大小、SHA-256、声明创建时间与签名者公钥指纹，使用 RSA-PSS 签名但不携带签名公钥。验证端必须独立提供可信公钥；提供 GUI 与命令行验证，可脱离本地数据目录和数据库。受信公钥与文件/签名校验分开报告。
 - **FR-25 文件工作台**：主窗口新增“文件工作台”，左侧逻辑文件、右侧版本历史；支持登记文件/新版本、验证所选版本、恢复为新版本、补存旧版本快照、为指定版本打开 ABE 发布，并显示所注册路径、公钥指纹、修改说明和快照可用性。长操作复用主窗口后台队列并带关闭保护。
-- **Windows 打包与演示**：`scripts/build_windows.ps1` 用 PyInstaller 生成 `dist/CampusFileVerify/CampusFileVerify.exe`（GUI）和 `dist/cfv-credential/cfv-credential.exe`（独立凭证命令行），打包包含 `mclbn256` 元数据与原生库；`scripts/smoke_test_windows.ps1` 在复制到临时目录的干净副本上验证初始化和凭证独立校验。提供 `scripts/generate_demo.cmd`、`scripts/run_aa_demo.cmd`、`scripts/run_sender_demo.cmd`、`scripts/run_receiver_demo.cmd` 一键演示脚本。GitHub Actions 配置在 `.github/workflows/ci.yml`。
+- **Windows 打包与演示**：`scripts/build_windows.ps1` 用 PyInstaller 生成 `dist/CampusFileVerify/CampusFileVerify.exe`（GUI）和 `dist/cfv-credential/cfv-credential.exe`（独立凭证命令行），打包包含 `mclbn256` 元数据与原生库；CLI 在解析参数前把 stdout/stderr 统一为 UTF-8，兼容英文 Windows/CP1252 与重定向输出；`scripts/smoke_test_windows.ps1` 在复制到临时目录的干净副本上验证初始化、凭证独立校验和重定向输出的严格 UTF-8 解码。提供 `scripts/generate_demo.cmd`、`scripts/run_aa_demo.cmd`、`scripts/run_sender_demo.cmd`、`scripts/run_receiver_demo.cmd` 一键演示脚本。GitHub Actions 配置在 `.github/workflows/ci.yml`。
 - **数据兼容与迁移**：`app.db` 从 `user_version=1` 自动升级到 **2**，保留 0.3.0 登记/密钥/核对日志，并按路径归并出逻辑文件版本；`abe.sqlite` 从 2 升级到 **3**，保留既有信任、系统、历史数据并增加 `recipient` 信任角色、回执表和发送者/文件摘要列。旧 v1/v2 密文包、旧签名和接收者密钥仍按原流程可用。升级前仍建议备份；0.4.0 数据库不应由旧程序直接读取。
 - **测试与证据**：自动化测试、打包冒烟、升级与安全回归见 [0.4.0 P1-B 实施记录](docs/p1b-v0.4.0-implementation-report.md)；人工操作项见 [0.4.0 用户待办](0.4.0_用户待办事项.md)。本次未修改汇报 PPT，未代做真实 Windows ACL 隔离、独立非开发人员测试或最终课堂演示/录屏。
 
@@ -433,13 +433,13 @@ ABE 状态库 `data/abe/abe.sqlite` 与原 `app.db` 完全分离：
 
 当前本机结果（2026-12-22，0.4.0）：
 
-- `pytest`：**314 项通过**（0 失败、0 跳过，94.54 秒）。其中 272 项为 0.3.0 既有基线（仍全部保留），新增 42 项覆盖回执、独立凭证、版本/加密快照、v1→v2 与 ABE v2→v3 迁移、文件工作台、凭证/版本 GUI、打包后默认数据目录和跨目录离线验证。新增测试也包含篡改、错误公钥、重复/冲突回执、未知包、v1 不可签发回执、目标不覆盖和受保护目录拒绝等安全回归。
-- 全新虚拟环境：在临时 venv 中按 `requirements.lock` 安装后 `pip check` 通过，全量 **314 项通过**（95.35 秒）。临时测试/安装目录在系统临时目录，不修改项目 `data/`。
-- 打包冒烟：`build_windows.ps1` 与 `smoke_test_windows.ps1` 本机执行通过；在临时目录复制构建产物后验证 GUI 初始化、ABE 的 `mclbn256` 元数据、凭证签发/导出、独立目录验证和篡改文件拒绝。详细步骤、风险和未执行项见 [0.4.0 实施记录](docs/p1b-v0.4.0-implementation-report.md)。
+- `pytest`：**321 项通过**（0 失败、0 跳过，115.88 秒）。其中 272 项为 0.3.0 既有基线（仍全部保留），新增 49 项覆盖回执、独立凭证、版本/加密快照、v1→v2 与 ABE v2→v3 迁移、文件工作台、凭证/版本 GUI、打包后默认数据目录和跨目录离线验证；其中 7 项为 CLI UTF-8/CP1252 与重定向输出回归。新增测试也包含篡改、错误公钥、重复/冲突回执、未知包、v1 不可签发回执、目标不覆盖和受保护目录拒绝等安全回归。
+- 全新虚拟环境：在临时 venv 中按 `requirements.lock` 安装后 `pip check` 通过，全量 **321 项通过**（121.41 秒）。临时测试/安装目录在系统临时目录，不修改项目 `data/`。
+- 打包冒烟：`build_windows.ps1` 与 `smoke_test_windows.ps1` 本机执行通过；在临时目录复制构建产物后验证 GUI 初始化、ABE 的 `mclbn256` 元数据、凭证签发/导出、独立目录验证、篡改文件拒绝，以及重定向 stdout/stderr 的严格 UTF-8 解码。详细步骤、风险和未执行项见 [0.4.0 实施记录](docs/p1b-v0.4.0-implementation-report.md)。
 - 原登记/核对性能：约 10 MiB 文件连续核对 5 次，中位耗时 **0.0265 秒**，低于 SRS 的 3 秒目标（业务服务 `verify()` 耗时，包含文件读取、SHA-256、验签和日志写入，不包含 Tk 重绘）。
 - ABE 性能（本次 5 次中位数）：Setup 0.000529 s、KeyGen 0.005435 s、Encrypt 0.002352 s、Decrypt 0.000882 s、A2BE Decrypt 0.000711 s；10 MiB 服务层发布/解密 0.122577/0.142788 s；100 MiB 流式文件 Python 堆峰值发布 20.050 MiB、解密 12.101 MiB。均达到原目标；本次原始样本见 [p1b-v0.4.0-abe-performance-results.json](docs/p1b-v0.4.0-abe-performance-results.json)，0.2.0 基线和 0.3.0 样本仍保留。
 - 测量环境：Windows 11（10.0.26200）64 位、Python 3.12.3、Intel64 Family 6；测试机显示缩放为 200%。
-- GitHub Actions 工作流已添加（Windows 测试 + 打包 + 冒烟 + artifact），但本次未推送，未实际取得远端 CI 运行结果。
+- GitHub Actions 工作流包含 Windows 测试、打包、冒烟（UTF-8 重定向输出）与 artifact 上传；远端运行结果以该分支最新 Actions 记录为准。
 
 测试在无图形环境会自动跳过 Tkinter 冒烟用例；Windows 11 本地环境会正常执行。
 
@@ -500,6 +500,7 @@ campus-file-verify/
 │  ├─ verification_credentials.py      # .cfvverify 规范 JSON/签名/解析
 │  ├─ credential_service.py            # 凭证签发/离线验证服务
 │  ├─ credential_cli.py                # 凭证 issue/export-public-key/verify 命令行
+│  ├─ cli_io.py                        # CLI stdout/stderr UTF-8 重配（CP1252/冻结环境）
 │  ├─ errors.py                        # 面向用户的业务异常
 │  ├─ fileops.py                       # 原子 no-clobber 提交、跨进程文件锁
 │  ├─ keys.py                          # 本地签名密钥状态、迁移、轮换、公钥导出
@@ -557,6 +558,7 @@ campus-file-verify/
 │  ├─ test_keytool.py                   # 签名密钥维护命令行
 │  ├─ test_services.py
 │  ├─ test_config.py                    # 源码/打包默认数据目录
+│  ├─ test_cli_encoding.py              # CP1252/重定向 UTF-8 CLI 回归
 │  ├─ test_snapshots.py                 # 加密快照/篡改/防覆盖/流式
 │  ├─ test_file_versions.py             # 版本、迁移、验证、恢复、旧快照补存
 │  ├─ test_receipts.py                  # 回执格式/签名/严格解析

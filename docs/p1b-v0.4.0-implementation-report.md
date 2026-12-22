@@ -69,10 +69,11 @@
   - `dist/cfv-credential/cfv-credential.exe`（凭证命令行，onedir）
 - 打包包含 `mclbn256` 元数据，修复其 `importlib.metadata.version` 检查和动态导入问题；构建时显式收集 `mclbn256` 模块/子模块并复制元数据。
 - 打包后默认数据目录是 exe 同级 `data/`，不写进 `_internal`。
-- 新增克隆到临时目录后执行的冒烟：GUI `--init-only`、默认数据目录、凭证导出/签发、独立目录验证、篡改文件拒绝。
+- 新增克隆到临时目录后执行的冒烟：GUI `--init-only`、默认数据目录、凭证导出/签发、独立目录验证、篡改文件拒绝；冒烟捕获原始重定向 stdout/stderr 并严格按 UTF-8 解码。
+- CLI 在解析参数前统一将 stdout/stderr 重配为 UTF-8；英文 Windows 的 CP1252 代码页下也可输出中文，窗口模式下安全跳过为 `None` 的流。
 - 演示生成器现在生成：两版课程定稿及快照、离线凭证、接收者 A 解密文件、A 的签收回执并导入 AA 发送端。
 - 一键脚本：`generate_demo.cmd` 输出独立的 `demo-data-v040/`，`run_aa_demo.cmd` / `run_sender_demo.cmd` / `run_receiver_demo.cmd` 优先启动打包 exe。旧 `demo-data/` 未被覆盖。
-- GitHub Actions 工作流包含 Windows 测试、构建、冒烟和 artifact 上传；本次未推送仓库，因此未实际运行远端 CI。
+- GitHub Actions 工作流包含 Windows 测试、构建、冒烟和 artifact 上传；修复后的分支已推送，远端结果见该分支最新 Actions 记录。
 
 ## 7. 验证记录
 
@@ -84,7 +85,7 @@
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-结果：**314 passed，0 failed，0 skipped，94.54 秒**。
+结果：**321 passed，0 failed，0 skipped，115.88 秒**。
 
 覆盖新增：
 
@@ -94,6 +95,7 @@
 - 凭证格式/公钥独立/篡改/错误公钥/丢失目标/跨目录、命令行签发与验证；
 - 文件工作台、凭证按钮、历史版本发送/清理、登记/恢复 UI；
 - 源码/打包默认数据目录；
+- CLI UTF-8：CP1252 流重配、窗口模式 `None`/缓冲区回退、四个命令入口的英文 Windows 重定向帮助输出、凭证导出/错误路径的中文 stdout/stderr；
 - 兼容性：v1/v2 密文、旧接收者密钥和旧信任/历史数据仍保留在测试中。
 
 ### 全新虚拟环境
@@ -106,7 +108,7 @@ python -m pip check
 python -m pytest -q
 ```
 
-结果：`pip check` 无损坏依赖；**314 passed，0 failed，0 skipped，95.35 秒**。临时 venv 与测试文件均在系统临时目录，不改动项目 `data/`。
+结果：`pip check` 无损坏依赖；**321 passed，0 failed，0 skipped，121.41 秒**。临时 venv 与测试文件均在系统临时目录，不改动项目 `data/`。
 
 ### 性能回归（本次抽样）
 
@@ -127,9 +129,15 @@ python -m pytest -q
 .\scripts\smoke_test_windows.ps1
 ```
 
-结果：在临时目录复制构建产物后通过；已验证 GUI 初始化、打包的 `mclbn256` 元数据、凭证导出/签发、独立目录验证和篡改文件拒绝。
+结果：在临时目录复制构建产物后通过；已验证 GUI 初始化、打包的 `mclbn256` 元数据、凭证导出/签发、独立目录验证、篡改文件拒绝和重定向输出的严格 UTF-8 解码。
 
-### 演示环境
+### CLI UTF-8 / CP1252 回归（2026-12-22 修复）
+
+- 失败现象：GitHub Actions 的 Windows 打包冒烟在英文 Windows（ANSI 代码页 CP1252）上执行 `cfv-credential.exe export-public-key` 时，`credential_cli.py` 的中文 `print` 抛出 `UnicodeEncodeError`。冻结/重定向进程的文本流没有按 UTF-8 初始化。
+- 代码修复：新增 `campus_file_verify/cli_io.py`，在 `credential_cli.main`、`abe.cli.main`、`keytool.main` 和顶层 `__main__.main` 解析参数前调用 `configure_utf8_stdio()`。优先用流的 `reconfigure(encoding="utf-8", errors="replace")`；无 `reconfigure` 时回退包裹原 buffer；`None`/窗口模式和非标准流安全跳过。
+- 测试新增：`tests/test_cli_encoding.py` 7 项，分别覆盖 CP1252 文本流重配、窗口/无 `reconfigure` 流回退、四个命令行入口在 `PYTHONIOENCODING=cp1252` + 重定向下的帮助输出、凭证导出成功输出和缺失凭证 stderr 输出。
+- 冒烟增强：`scripts/smoke_test_windows.ps1` 通过重定向文件捕获原生 stdout/stderr，严格 UTF-8 解码并检查中文输出（含缺失凭证错误路径）；`scripts/build_windows.ps1` 和冒烟脚本新增可选 `-DistPath`/`-BuildPath`，便于在 GUI 正在人工演示时安全构建到备用目录。
+- 本次修复本地结果：项目 venv **321 passed**、全新 venv **321 passed**、固定构建复制后冒烟通过；本机原始输出已用 CP1252 环境变量加重定向额外复核。远端 CI 结果见分支最新 Actions 记录。
 
 `scripts/generate_demo.cmd` 已生成 `demo-data-v040/`（约 0.67 MiB），并用 `run_demo.ps1 -CheckOnly` 验证 AA/接收者角色路径和打包 exe 定位。旧 `demo-data/` 未改写。
 
@@ -142,7 +150,7 @@ python -m pytest -q
 - 回执和凭证都不提供可信时间戳、实时撤销、在线身份或来源真实性；首次信任仍依赖独立渠道人工核对公钥指纹。 
 - 0.3.0 历史发件记录不含发送者公钥/文件摘要，旧回执的“元数据交叉核对”只能报告未完成。 
 - 打包产物是 PyInstaller onedir（每个约 40 MB），尚需真实干净 Windows 机器/账户上的首次运行、SmartScreen/杀软提示和用户界面人工检查。
-- 本机 CI 工作流尚未实际推送/运行；需要项目负责人推送分支后确认 GitHub Actions 结果。
+- GitHub Actions 工作流已随分支推送并自动运行；远端测试/打包日志和 artifact 以该分支最新 Actions 记录为准。
 
 ## 9. 未完成/人工事项（不得写成已完成）
 

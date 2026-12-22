@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 |---|---|
 | 当前版本 | `campus-file-verify` 0.4.0（P1-B 优先功能 + Windows 打包；2026-12-22） |
-| 适用代码 | 分支 `feat/p1b-v0.4.0`，基于 0.3.0 检查点 `1bf3b1c`；**未推送/未打标签** |
-| 当前测试 | 项目 `.venv`：314 passed；全新 venv 按 requirements.lock：314 passed；0 failed、0 skipped |
+| 适用代码 | 分支 `feat/p1b-v0.4.0`，基于 0.3.0 检查点 `1bf3b1c`；分支已推送、未打标签；远端 CI 以该分支最新 Actions 记录为准 |
+| 当前测试 | 项目 `.venv`：321 passed；全新 venv 按 requirements.lock：321 passed；0 failed、0 skipped |
 | 本轮范围 | FR-22 文件版本/快照/恢复、FR-23 数字签收回执、FR-24 独立离线验证凭证、FR-25 文件工作台、Windows 打包/演示/CI；**FR-26～FR-28 未实施** |
 | 详细记录 | [0.4.0 P1-B 实施记录](p1b-v0.4.0-implementation-report.md)、[格式变更](p1b-v0.4.0-format-changes.md)、[人工验收清单](p1b-v0.4.0-acceptance-checklist.md)、[0.4.0 性能 JSON](p1b-v0.4.0-abe-performance-results.json)；0.3.0 记录如下保留 |
 

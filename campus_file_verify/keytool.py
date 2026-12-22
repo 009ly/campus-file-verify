@@ -13,6 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from .cli_io import configure_utf8_stdio
 from .config import AppPaths
 from .database import Database
 from .errors import AppError
@@ -49,6 +50,7 @@ def _manager(data_dir: Path | None) -> tuple[AppPaths, Database, KeyManager]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     args = _build_parser().parse_args(argv)
     try:
         _paths, database, manager = _manager(args.data_dir)

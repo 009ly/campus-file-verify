@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .bootstrap import build_application
+from .cli_io import configure_utf8_stdio
 from .config import AppPaths
 
 
@@ -61,6 +62,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     args = _build_parser().parse_args(argv)
     if args.data_dir is not None:
         paths = AppPaths(args.data_dir, args.abe_data_dir, args.distribution_dir)

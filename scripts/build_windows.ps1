@@ -1,7 +1,9 @@
 param(
     [switch]$SkipGui,
     [switch]$SkipCredential,
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$DistPath = "dist",
+    [string]$BuildPath = "build"
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,8 +14,16 @@ $python = Join-Path $root ".venv\Scripts\python.exe"
 if (-not (Test-Path $python)) {
     $python = "python"
 }
-$dist = Join-Path $root "dist"
-$build = Join-Path $root "build"
+if ([System.IO.Path]::IsPathRooted($DistPath)) {
+    $dist = [System.IO.Path]::GetFullPath($DistPath)
+} else {
+    $dist = [System.IO.Path]::GetFullPath((Join-Path $root $DistPath))
+}
+if ([System.IO.Path]::IsPathRooted($BuildPath)) {
+    $build = [System.IO.Path]::GetFullPath($BuildPath)
+} else {
+    $build = [System.IO.Path]::GetFullPath((Join-Path $root $BuildPath))
+}
 
 if ($Clean) {
     # Only remove build output folders; never touch data/, demo-data/, or user files.

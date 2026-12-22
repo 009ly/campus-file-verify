@@ -10,14 +10,7 @@ from typing import Any
 
 from ..errors import AppError
 from . import theme
-
-
-def _center(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
-    parent.update_idletasks()
-    window.update_idletasks()
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
-    window.geometry(f"{width}x{height}+{x}+{y}")
+from .shell import AppShell, ScrollableContent, adaptive_pair
 
 
 class WorkbenchWindow:
@@ -37,13 +30,11 @@ class WorkbenchWindow:
         self.top.title("文件工作台")
         self.top.configure(bg=theme.BG)
         self.top.transient(parent)
-        _center(self.top, parent, 1260, 820)
-        self.top.minsize(1000, 660)
+        theme.size_window(self.top, (1280, 760), (620, 500), parent=parent)
         self.top.protocol("WM_DELETE_WINDOW", self._on_close)
         self.family = theme.setup_styles(self.top)
 
         self.status_var = tk.StringVar(value="就绪。")
-        self.details_var = tk.StringVar(value="请选择一个逻辑文件和版本。")
         self.verification_var = tk.StringVar(value="")
         self.version_note_var = tk.StringVar(value="")
 
@@ -53,58 +44,47 @@ class WorkbenchWindow:
     # ------------------------------------------------------------- 界面
 
     def _build_ui(self) -> None:
-        self.top.grid_rowconfigure(1, weight=1)
-        self.top.grid_columnconfigure(0, weight=1)
-
-        header = tk.Frame(self.top, bg=theme.NAVY, padx=20, pady=13)
-        header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(0, weight=1)
-        tk.Label(
-            header,
-            text="文件工作台",
-            bg=theme.NAVY,
-            fg="#ffffff",
-            font=(self.family, 18, "bold"),
-        ).grid(row=0, column=0, sticky="w")
-        tk.Label(
-            header,
-            text="逻辑文件 · 版本历史 · 加密快照 · 恢复为新版本 · 指定版本 ABE 发送",
-            bg=theme.NAVY,
-            fg="#c9daee",
-            font=(self.family, 9),
-        ).grid(row=1, column=0, sticky="w", pady=(3, 0))
-
-        paned = ttk.Panedwindow(self.top, orient="horizontal")
-        paned.grid(row=1, column=0, sticky="nsew", padx=14, pady=(12, 6))
-
-        left = ttk.Frame(paned, padding=(4, 4))
-        right = ttk.Frame(paned, padding=(10, 4))
-        paned.add(left, weight=2)
-        paned.add(right, weight=3)
+        self.shell = AppShell(self.top, "文件管理 / 文件工作台")
+        self.shell.add_item("verify", "登记与核对", "file", self._on_close)
+        self.shell.add_item("workbench", "文件工作台", "folder", lambda: self.scroll.canvas.yview_moveto(0))
+        self.shell.set_active("workbench")
+        self.scroll = ScrollableContent(self.shell.content)
+        self.scroll.grid(row=0, column=0, sticky="nsew")
+        body = self.scroll.body
+        body.grid_columnconfigure(0, weight=1)
+        ttk.Label(body, text="文件工作台", style="PageTitle.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, theme.dp(self.top, 24)))
+        columns = ttk.Frame(body)
+        columns.grid(row=1, column=0, sticky="nsew")
+        left = ttk.Frame(columns)
+        right = ttk.Frame(columns)
         self._build_left(left)
         self._build_right(right)
-
-        ttk.Label(
-            self.top,
-            textvariable=self.status_var,
-            style="StatusBar.TLabel",
-        ).grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 10))
+        adaptive_pair(columns, left, right, threshold=880, weights=(2, 3))
+        status = ttk.Label(self.shell.footer, textvariable=self.status_var,
+                           style="StatusBar.TLabel", width=1)
+        status.grid(row=0, column=0, sticky="ew")
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)))
 
     def _build_left(self, parent: ttk.Frame) -> None:
-        parent.grid_rowconfigure(1, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
         parent.grid_columnconfigure(0, weight=1)
-        ttk.Label(
-            parent,
-            text="逻辑文件",
-            style="Card.TLabel",
-        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
-
-        card = ttk.LabelFrame(parent, text=" 文件（按路径自动归并） ", padding=(10, 8))
-        card.grid(row=1, column=0, sticky="nsew")
-        card.grid_rowconfigure(0, weight=1)
+        card = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.top, 24))
+        card.grid(row=0, column=0, sticky="nsew")
+        card.grid_rowconfigure(1, weight=1)
         card.grid_columnconfigure(0, weight=1)
+
+        heading = ttk.Frame(card, style="Card.TFrame")
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 9))
+        ttk.Label(heading, text="逻辑文件", style="Section.Card.TLabel").pack(side="left")
+        self.register_file_button = ttk.Button(
+            heading, text="登记文件…", command=self._register_new_file, style="Primary.TButton",
+        )
+        self.register_file_button.pack(side="right")
+        self._action_buttons.append(self.register_file_button)
+
         tree_frame = ttk.Frame(card, style="Card.TFrame")
-        tree_frame.grid(row=0, column=0, sticky="nsew")
+        tree_frame.grid(row=1, column=0, sticky="nsew")
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
         columns = ("title", "versions", "latest", "time")
@@ -112,22 +92,23 @@ class WorkbenchWindow:
             tree_frame,
             columns=columns,
             show="headings",
-            height=20,
+            height=8,
             selectmode="browse",
         )
         headings = {
             "title": "文件",
             "versions": "版本数",
             "latest": "最新版本",
-            "time": "最新登记时间",
+            "time": "登记时间",
         }
-        widths = {"title": 230, "versions": 65, "latest": 80, "time": 150}
+        scale = self.top.winfo_fpixels("1i") / 96
+        widths = {"title": 145, "versions": 60, "latest": 74, "time": 148}
         for column in columns:
-            self.document_tree.heading(column, text=headings[column])
+            self.document_tree.heading(column, text=headings[column], anchor="w")
             self.document_tree.column(
                 column,
-                width=widths[column],
-                minwidth=55,
+                width=round(widths[column] * scale),
+                minwidth=round(55 * scale),
                 anchor="w",
                 stretch=column == "title",
             )
@@ -136,14 +117,22 @@ class WorkbenchWindow:
             tree_frame, orient="vertical", command=self.document_tree.yview
         )
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.document_tree.configure(yscrollcommand=scrollbar.set)
+        horizontal = ttk.Scrollbar(
+            tree_frame, orient="horizontal", command=self.document_tree.xview
+        )
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.document_tree.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        self.document_tree.tag_configure("stripe", background=theme.STRIPE)
         self.document_tree.bind("<<TreeviewSelect>>", self._on_document_select)
+        self.empty_documents = ttk.Label(
+            tree_frame, text="还没有登记文件", style="Muted.Card.TLabel",
+        )
 
     def _build_right(self, parent: ttk.Frame) -> None:
         parent.grid_rowconfigure(0, weight=1)
         parent.grid_columnconfigure(0, weight=1)
 
-        version_card = ttk.LabelFrame(parent, text=" 版本历史 ", padding=(10, 8))
+        version_card = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.top, 24))
         version_card.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
         version_card.grid_rowconfigure(1, weight=1)
         version_card.grid_columnconfigure(0, weight=1)
@@ -152,8 +141,8 @@ class WorkbenchWindow:
         top_row.grid_columnconfigure(0, weight=1)
         ttk.Label(
             top_row,
-            text="选中版本后可验证快照、恢复为新版本或打开指定版本 ABE 发送。",
-            style="Muted.Card.TLabel",
+            text="版本历史",
+            style="Section.Card.TLabel",
         ).grid(row=0, column=0, sticky="w")
         self.refresh_button = ttk.Button(
             top_row,
@@ -178,6 +167,7 @@ class WorkbenchWindow:
         self.version_tree = ttk.Treeview(
             tree_frame,
             columns=columns,
+            displaycolumns=("version", "snapshot", "created_at", "note", "sha256", "registration", "origin"),
             show="headings",
             height=9,
             selectmode="browse",
@@ -194,18 +184,19 @@ class WorkbenchWindow:
         widths = {
             "version": 55,
             "created_at": 145,
-            "sha256": 430,
-            "note": 160,
+            "sha256": 138,
+            "note": 145,
             "registration": 75,
             "origin": 55,
             "snapshot": 55,
         }
+        scale = self.top.winfo_fpixels("1i") / 96
         for column in columns:
-            self.version_tree.heading(column, text=headings[column])
+            self.version_tree.heading(column, text=headings[column], anchor="w")
             self.version_tree.column(
                 column,
-                width=widths[column],
-                minwidth=45,
+                width=round(widths[column] * scale),
+                minwidth=round(48 * scale),
                 anchor="w",
                 stretch=column in {"sha256", "note"},
             )
@@ -222,29 +213,40 @@ class WorkbenchWindow:
             yscrollcommand=vertical.set,
             xscrollcommand=horizontal.set,
         )
+        self.version_tree.tag_configure("stripe", background=theme.STRIPE)
         self.version_tree.bind("<<TreeviewSelect>>", self._on_version_select)
 
-        details_card = ttk.LabelFrame(parent, text=" 所选版本 ", padding=(10, 8))
+        details_card = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.top, 24))
         details_card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         details_card.grid_columnconfigure(0, weight=1)
-        details_label = ttk.Label(
-            details_card,
-            textvariable=self.details_var,
-            style="Card.TLabel",
-            justify="left",
-            wraplength=820,
+        ttk.Label(details_card, text="所选版本", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 7)
         )
-        details_label.grid(row=0, column=0, sticky="w")
+        self.details_text = tk.Text(
+            details_card, height=6, width=1, wrap="char", bg=theme.NEUTRAL_BG,
+            fg=theme.INK, font=(self.family, 9), borderwidth=0, highlightthickness=0,
+            padx=8, pady=5, state="disabled",
+        )
+        self.details_text.grid(row=1, column=0, sticky="ew")
+        details_scroll = ttk.Scrollbar(
+            details_card, orient="vertical", command=self.details_text.yview
+        )
+        details_scroll.grid(row=1, column=1, sticky="ns")
+        self.details_text.configure(yscrollcommand=details_scroll.set)
         verification_label = ttk.Label(
             details_card,
             textvariable=self.verification_var,
             style="Muted.Card.TLabel",
             justify="left",
-            wraplength=820,
+            width=1,
         )
-        verification_label.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        verification_label.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        verification_label.bind(
+            "<Configure>",
+            lambda event: verification_label.configure(wraplength=max(1, event.width)),
+        )
 
-        actions = ttk.LabelFrame(parent, text=" 版本操作 ", padding=(10, 8))
+        actions = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.top, 24))
         actions.grid(row=2, column=0, sticky="ew")
         actions.grid_columnconfigure(1, weight=1)
         ttk.Label(actions, text="版本说明（可选）：", style="Card.TLabel").grid(
@@ -255,41 +257,42 @@ class WorkbenchWindow:
         )
         self.version_note_entry.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-        row_one = ttk.Frame(actions)
-        row_one.grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        self.register_file_button = self._action_button(
-            row_one,
-            "登记文件…",
-            self._register_new_file,
-        )
+        buttons = ttk.Frame(actions, style="Card.TFrame")
+        buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        buttons.grid_columnconfigure((0, 1, 2), weight=1, uniform="version-action")
         self.register_version_button = self._action_button(
-            row_one,
+            buttons,
             "登记新版本…",
             self._register_new_version,
         )
         self.verify_version_button = self._action_button(
-            row_one,
-            "验证所选版本",
+            buttons,
+            "验证版本",
             self._verify_selected_version,
         )
-
-        row_two = ttk.Frame(actions)
-        row_two.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.restore_version_button = self._action_button(
-            row_two,
+            buttons,
             "恢复为新版本…",
             self._restore_selected_version,
         )
         self.send_version_button = self._action_button(
-            row_two,
-            "安全发送此版本…",
+            buttons,
+            "安全发送…",
             self._send_selected_version,
         )
         self.adopt_snapshot_button = self._action_button(
-            row_two,
-            "补存当前文件快照",
+            buttons,
+            "补存快照",
             self._adopt_legacy_snapshot,
         )
+
+        for index, button in enumerate((
+            self.register_version_button, self.verify_version_button, self.restore_version_button,
+            self.send_version_button, self.adopt_snapshot_button,
+        )):
+            row, column = divmod(index, 3)
+            button.grid(row=row, column=column, sticky="ew", padx=(0, 6), pady=(0, 6))
+
     def _action_button(
         self,
         parent: ttk.Frame,
@@ -297,9 +300,15 @@ class WorkbenchWindow:
         command,
     ) -> ttk.Button:
         button = ttk.Button(parent, text=text, command=command)
-        button.pack(side="left", padx=(0, 8))
         self._action_buttons.append(button)
         return button
+
+    def _show_version_details(self, text: str) -> None:
+        self.details_text.configure(state="normal")
+        self.details_text.delete("1.0", "end")
+        self.details_text.insert("1.0", text)
+        self.details_text.configure(state="disabled")
+        self.details_text.yview_moveto(0)
 
     # ------------------------------------------------------------- 数据加载
 
@@ -324,7 +333,7 @@ class WorkbenchWindow:
             documents = []
         self.document_tree.delete(*self.document_tree.get_children())
         self._documents_by_iid = {}
-        for document in documents:
+        for index, document in enumerate(documents):
             try:
                 versions = self.app.database.list_document_versions(document.id)
             except Exception:
@@ -342,7 +351,12 @@ class WorkbenchWindow:
                     f"v{latest.version_number}" if latest else "—",
                     latest.created_at if latest else "—",
                 ),
+                tags=("stripe",) if index % 2 else (),
             )
+        if documents:
+            self.empty_documents.place_forget()
+        else:
+            self.empty_documents.place(relx=0.5, rely=0.45, anchor="center")
         target = None
         if select_document_id is not None and str(select_document_id) in self._documents_by_iid:
             target = str(select_document_id)
@@ -352,7 +366,7 @@ class WorkbenchWindow:
             self._loaded_document_id = None
             self._versions_by_iid = {}
             self.version_tree.delete(*self.version_tree.get_children())
-            self.details_var.set("尚无逻辑文件；可通过主窗口或下方“登记文件…”创建版本。")
+            self._show_version_details("在左侧登记文件后，可在此查看对应版本。")
             self.verification_var.set("")
             self.status_var.set("尚无逻辑文件。")
             self._refresh_button_states()
@@ -387,7 +401,7 @@ class WorkbenchWindow:
             versions = []
         self.version_tree.delete(*self.version_tree.get_children())
         self._versions_by_iid = {}
-        for version in versions:
+        for index, version in enumerate(versions):
             try:
                 registration = self.app.database.get_registration(version.registration_id)
             except Exception:
@@ -411,6 +425,7 @@ class WorkbenchWindow:
                     "恢复" if version.origin == "restored" else "登记",
                     "有" if snapshot_available else "无",
                 ),
+                tags=("stripe",) if index % 2 else (),
             )
         target = None
         if select_version_id is not None and str(select_version_id) in self._versions_by_iid:
@@ -438,7 +453,7 @@ class WorkbenchWindow:
     def _on_version_select(self, _event: object | None = None) -> None:
         version = self._selected_version()
         if version is None:
-            self.details_var.set("尚未选择版本。")
+            self._show_version_details("尚未选择版本。")
             self.verification_var.set("")
             self._refresh_button_states()
             return
@@ -448,7 +463,7 @@ class WorkbenchWindow:
             self._show_unexpected("读取版本详情", exc)
             registration = None
         if registration is None:
-            self.details_var.set("版本关联的登记记录无法读取。")
+            self._show_version_details("版本关联的登记记录无法读取。")
             self.verification_var.set("")
             self._refresh_button_states()
             return
@@ -458,7 +473,7 @@ class WorkbenchWindow:
             if version.restored_from_version_id is not None
             else ""
         )
-        self.details_var.set(
+        self._show_version_details(
             f"版本：v{version.version_number}    登记编号：{version.registration_id}"
             f"    来源：{'恢复' if version.origin == 'restored' else '登记'}{restored}\n"
             f"SHA-256：{registration.digest}\n"

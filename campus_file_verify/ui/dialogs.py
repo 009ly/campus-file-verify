@@ -10,14 +10,6 @@ from ..models import Registration
 from . import theme
 
 
-def _center(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
-    parent.update_idletasks()
-    window.update_idletasks()
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
-    window.geometry(f"{width}x{height}+{x}+{y}")
-
-
 class RegistrationDetailDialog:
     """只读展示一条登记记录的完整核对依据。"""
 
@@ -26,8 +18,7 @@ class RegistrationDetailDialog:
         self.top.title(f"登记详情 - #{registration.id} {registration.file_name}")
         self.top.configure(bg=theme.BG)
         self.top.transient(parent)
-        _center(self.top, parent, 820, 640)
-        self.top.minsize(640, 480)
+        theme.size_window(self.top, (820, 640), (640, 480), parent=parent)
 
         family = theme.pick_font_family(self.top)
 
@@ -36,14 +27,15 @@ class RegistrationDetailDialog:
         header.grid_columnconfigure(0, weight=1)
         ttk.Label(
             header,
-            text=f"登记编号 #{registration.id}",
+            text="登记详情",
             style="DialogTitle.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
-            text=registration.file_name,
+            text=f"#{registration.id}  {registration.file_name}",
             style="DialogMeta.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+            width=1,
+        ).grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
         body = ttk.Frame(self.top, padding=(18, 0, 18, 8))
         body.grid(row=1, column=0, sticky="nsew")
@@ -143,8 +135,7 @@ class HistoryDialog:
         self.top.title(f"核对历史 - #{registration.id} {registration.file_name}")
         self.top.configure(bg=theme.BG)
         self.top.transient(parent)
-        _center(self.top, parent, 960, 560)
-        self.top.minsize(760, 420)
+        theme.size_window(self.top, (960, 560), (760, 420), parent=parent)
 
         family = theme.pick_font_family(self.top)
 
@@ -153,14 +144,15 @@ class HistoryDialog:
         header.grid_columnconfigure(0, weight=1)
         ttk.Label(
             header,
-            text=f"登记编号 #{registration.id}",
+            text="核对历史",
             style="DialogTitle.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
-            text=f"文件：{registration.file_name}",
+            text=f"#{registration.id}  {registration.file_name}",
             style="DialogMeta.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+            width=1,
+        ).grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.path_label = ttk.Label(
             header,
             text=f"完整路径：{registration.file_path}",
@@ -225,6 +217,7 @@ class HistoryDialog:
         self.tree.tag_configure("ok", foreground=theme.OK_FG)
         self.tree.tag_configure("fail", foreground=theme.BAD_FG)
         self.tree.tag_configure("warn", foreground=theme.WARN_FG)
+        self.tree.tag_configure("stripe", background=theme.STRIPE)
 
         self.empty_label = tk.Label(
             tree_frame,
@@ -263,7 +256,7 @@ class HistoryDialog:
             return
 
         self.tree.delete(*self.tree.get_children())
-        for log in logs:
+        for index, log in enumerate(logs):
             if log.content_result == "未执行":
                 tag = "warn"
             elif log.content_result == "一致" and log.signature_result == "通过":
@@ -281,7 +274,7 @@ class HistoryDialog:
                     log.error_reason or "—",
                     log.duration_ms,
                 ),
-                tags=(tag,),
+                tags=(tag, "stripe") if index % 2 else (tag,),
             )
 
         if logs:

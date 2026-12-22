@@ -7,7 +7,7 @@ import threading
 import traceback
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Any, Callable
 
 from .. import APP_NAME
@@ -18,6 +18,7 @@ from ..keys import SigningKeyState
 from ..models import Registration, VerificationOutcome
 from ..verification_credentials import CREDENTIAL_EXTENSION
 from . import theme
+from .shell import AppShell, ScrollableContent, adaptive_pair
 from .dialogs import HistoryDialog, RegistrationDetailDialog
 
 FILE_PLACEHOLDER = ""
@@ -34,13 +35,14 @@ class MainWindow:
         self._registrations: dict[str, Registration] = {}
         self._abe_window = None
         self._workbench_window = None
-        self.send_button = None
+        self.gutter = theme.dp(root, 16)
         self._busy = False
         self._progress_queue: queue_module.Queue | None = None
         self._operation_on_success: Callable[[Any], None] | None = None
         self._operation_on_error: Callable[[Exception], None] | None = None
 
         self.path_var = tk.StringVar(value=FILE_PLACEHOLDER)
+        self.count_var = tk.StringVar(value="0 条登记")
         self.selection_var = tk.StringVar(value="未选择登记记录")
         self.content_var = tk.StringVar(value="尚未核对")
         self.signature_var = tk.StringVar(value="尚未核对")
@@ -49,11 +51,10 @@ class MainWindow:
         self.status_var = tk.StringVar(value="")
 
         root.title(APP_NAME)
-        root.geometry("1180x760")
-        root.minsize(1000, 660)
+        theme.size_window(root, (1280, 760), (620, 500))
         root.configure(bg=theme.BG)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
-        root.grid_rowconfigure(1, weight=1)
+        root.grid_rowconfigure(0, weight=1)
         root.grid_columnconfigure(0, weight=1)
 
         self._build_ui()
@@ -64,185 +65,118 @@ class MainWindow:
     # ------------------------------------------------------------- 界面构建
 
     def _build_ui(self) -> None:
-        self._build_header()
-
-        body = ttk.Frame(self.root, padding=(18, 14, 18, 10))
-        body.grid(row=1, column=0, sticky="nsew")
+        self.search_var = tk.StringVar(master=self.root)
+        self.shell = AppShell(self.root, "文件管理 / 登记与核对", search_var=self.search_var)
+        self.shell.add_item("verify", "登记与核对", "file", self._focus_records)
+        self.workbench_button = self.shell.add_item(
+            "workbench", "文件工作台", "folder", self._open_workbench)
+        self.shell.add_divider()
+        self.abe_button = self.shell.add_item(
+            "abe", "ABE 安全分发", "lock", self._open_abe)
+        self.shell.set_active("verify")
+        self.scroll = ScrollableContent(self.shell.content)
+        self.scroll.grid(row=0, column=0, sticky="nsew")
+        body = self.scroll.body
         body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(1, weight=1)
+        heading = ttk.Frame(body)
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, theme.dp(self.root, 24)))
+        heading.grid_columnconfigure(0, weight=1)
+        ttk.Label(heading, text="登记与核对", style="PageTitle.TLabel").grid(
+            row=0, column=0, sticky="w")
+        self.key_label = ttk.Label(heading, style="Muted.TLabel", width=1)
+        self.key_label.grid(row=1, column=0, sticky="ew", pady=(theme.dp(self.root, 6), 0))
+        self.key_label.bind("<Configure>", lambda e: self.key_label.configure(wraplength=max(1,e.width)))
+        actions = ttk.Frame(heading)
+        actions.grid(row=2, column=0, sticky="w", pady=(theme.dp(self.root, 12), 0))
+        self.verify_credential_button = ttk.Button(
+            actions, text="验证凭证…", command=self._verify_offline_credential)
+        self.export_public_key_button = ttk.Button(
+            actions, text="导出签名公钥…", command=self._export_signing_public_key)
+        self.verify_credential_button.pack(side="left", padx=(0, theme.dp(self.root, 8)))
+        self.export_public_key_button.pack(side="left")
 
         self._build_registration_area(body)
         self._build_content_area(body)
+        self._build_status_bar()
+        self.search_var.trace_add("write", self._search_changed)
 
-        ttk.Label(body, textvariable=self.status_var, style="StatusBar.TLabel").grid(
-            row=2, column=0, sticky="ew", pady=(8, 0)
-        )
+    def _focus_records(self) -> None:
+        self.scroll.canvas.yview_moveto(0)
+        self.tree.focus_set()
 
-    def _build_header(self) -> None:
-        header = tk.Frame(self.root, bg=theme.NAVY, padx=24, pady=16)
-        header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(0, weight=1)
-
-        left = tk.Frame(header, bg=theme.NAVY)
-        left.grid(row=0, column=0, sticky="w")
-        tk.Label(
-            left,
-            text=APP_NAME,
-            bg=theme.NAVY,
-            fg="#ffffff",
-            font=(self.family, 20, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            left,
-            text="定稿登记 · 完整性校验 · 数字签名验证 · 核对记录",
-            bg=theme.NAVY,
-            fg="#c9daee",
-            font=(self.family, 10),
-        ).pack(anchor="w", pady=(4, 0))
-
-        right = tk.Frame(header, bg=theme.NAVY)
-        right.grid(row=0, column=1, sticky="e")
-        self.key_label = tk.Label(
-            right,
-            text="",
-            bg=theme.NAVY,
-            fg="#dce8f6",
-            font=(self.family, 9),
-            justify="right",
-        )
-        self.key_label.pack(anchor="e")
-        tk.Label(
-            right,
-            text="本地离线运行 · SQLite 存储",
-            bg=theme.NAVY,
-            fg="#9fbede",
-            font=(self.family, 9),
-        ).pack(anchor="e", pady=(3, 0))
-        self.abe_button = tk.Button(
-            right,
-            text="ABE 安全分发",
-            command=self._open_abe,
-            bg=theme.ACCENT,
-            fg="#ffffff",
-            activebackground="#175cd3",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            font=(self.family, 9, "bold"),
-        )
-        self.abe_button.pack(anchor="e", pady=(8, 0))
-        self.workbench_button = tk.Button(
-            right,
-            text="文件工作台",
-            command=self._open_workbench,
-            bg="#24476f",
-            fg="#dce8f6",
-            activebackground="#315888",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            font=(self.family, 9),
-        )
-        self.workbench_button.pack(anchor="e", pady=(6, 0))
-        self.export_public_key_button = tk.Button(
-            right,
-            text="导出签名公钥…",
-            command=self._export_signing_public_key,
-            bg="#24476f",
-            fg="#dce8f6",
-            activebackground="#315888",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            font=(self.family, 8),
-        )
-        self.export_public_key_button.pack(anchor="e", pady=(6, 0))
+    def _search_changed(self, *_args) -> None:
+        self._display_registrations()
 
     def _build_registration_area(self, body: ttk.Frame) -> None:
-        card = ttk.LabelFrame(body, text=" 登记定稿并签名 ", padding=(14, 10))
-        card.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        card = ttk.Frame(body, style="Panel.TFrame", padding=theme.dp(self.root, 24))
+        card.grid(row=1, column=0, sticky="ew", pady=(0, theme.dp(self.root, 16)))
         card.grid_columnconfigure(1, weight=1)
 
-        ttk.Label(card, text="文件", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 10)
+        ttk.Label(card, text="登记定稿", style="Section.Card.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 8)
         )
-        self.path_entry = ttk.Entry(card, textvariable=self.path_var, state="readonly")
-        self.path_entry.grid(row=0, column=1, sticky="ew")
-        self.select_button = ttk.Button(
-            card, text="选择文件…", command=self._choose_file
+        ttk.Label(card, text="文件路径", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 12)
         )
-        self.select_button.grid(row=0, column=2, padx=(10, 8))
+        self.path_entry = ttk.Entry(card, textvariable=self.path_var, state="readonly", width=1)
+        self.path_entry.grid(row=1, column=1, sticky="ew")
+        self.select_button = ttk.Button(card, text="选择文件…", command=self._choose_file)
+        self.select_button.grid(row=1, column=2, padx=(10, 8), sticky="ew")
         self.register_button = ttk.Button(
-            card,
-            text="登记并签名",
-            style="Primary.TButton",
-            command=self._register_selected_file,
-            state="disabled",
+            card, text="登记并签名", style="Primary.TButton",
+            command=self._register_selected_file, state="disabled",
         )
-        self.register_button.grid(row=0, column=3)
-
-        ttk.Label(
-            card,
-            text="系统按原始字节计算 SHA-256 并用本地私钥签名；登记不会修改原文件。",
-            style="Muted.Card.TLabel",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.register_button.grid(row=1, column=3, sticky="ew")
 
     def _build_content_area(self, body: ttk.Frame) -> None:
         content = ttk.Frame(body)
-        content.grid(row=1, column=0, sticky="nsew")
-        content.grid_rowconfigure(0, weight=0)
-        content.grid_rowconfigure(1, weight=1)
+        content.grid(row=2, column=0, sticky="nsew")
+        content.grid_rowconfigure(0, weight=1)
         content.grid_columnconfigure(0, weight=3)
         content.grid_columnconfigure(1, weight=2)
 
         self._build_list_card(content)
-        self._build_action_card(content)
-        self._build_result_card(content)
+        self._build_verification_card(content)
+        adaptive_pair(content, self.list_card, self.verification_card, threshold=880, weights=(3, 2))
 
     def _build_list_card(self, parent: ttk.Frame) -> None:
-        card = ttk.LabelFrame(parent, text=" 登记列表 ")
-        card.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=(0, 12))
-        card.grid_rowconfigure(0, weight=1)
+        card = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.root, 24))
+        self.list_card = card
+        card.grid(row=0, column=0, sticky="nsew", padx=(0, self.gutter))
+        card.grid_rowconfigure(1, weight=1)
         card.grid_columnconfigure(0, weight=1)
 
+        heading = ttk.Frame(card, style="Card.TFrame")
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 9))
+        ttk.Label(heading, text="登记记录", style="Section.Card.TLabel").pack(side="left")
+        ttk.Label(heading, textvariable=self.count_var, style="Muted.Card.TLabel").pack(side="right")
+
         tree_frame = ttk.Frame(card, style="Card.TFrame")
-        tree_frame.grid(row=0, column=0, sticky="nsew")
+        tree_frame.grid(row=1, column=0, sticky="nsew")
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
 
-        columns = ("id", "name", "path", "registered_at")
         self.tree = ttk.Treeview(
             tree_frame,
-            columns=columns,
+            columns=("id", "name", "path", "registered_at"),
+            displaycolumns=("name", "registered_at", "id", "path"),
             show="headings",
             selectmode="browse",
-            height=14,
+            height=8,
         )
-        headings = {
-            "id": "登记编号",
-            "name": "文件名",
-            "path": "完整路径",
-            "registered_at": "登记时间",
-        }
-        widths = {"id": 78, "name": 140, "path": 360, "registered_at": 145}
-        for column in columns:
-            self.tree.heading(column, text=headings[column])
+        table_font = tkfont.Font(root=self.root, font=(self.family, 10))
+        for column, title, sample, stretch in (
+            ("name", "文件名", "实验报告定稿文件名.txt", True),
+            ("registered_at", "登记时间", "2026-12-22 09:30:00", False),
+            ("id", "编号", "000000", False),
+            ("path", "完整路径", "文件所在目录与名称", True),
+        ):
+            self.tree.heading(column, text=title, anchor="w")
             self.tree.column(
-                column,
-                width=widths[column],
-                minwidth=56,
-                anchor="w",
-                stretch=column == "path",
+                column, width=table_font.measure(sample) + 16,
+                minwidth=table_font.measure(title) + 16, anchor="w", stretch=stretch,
             )
+        self.tree.tag_configure("stripe", background=theme.STRIPE)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         vscroll.grid(row=0, column=1, sticky="ns")
@@ -251,188 +185,114 @@ class MainWindow:
         self.tree.configure(yscrollcommand=vscroll.set, xscrollcommand=hscroll.set)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
-        self.empty_label = ttk.Label(
-            card,
-            text="暂无登记记录，请先选择文件并登记定稿。",
-            style="Muted.Card.TLabel",
-        )
-        self.empty_label.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.empty_state = ttk.Frame(tree_frame, style="Card.TFrame")
+        self.empty_title = ttk.Label(self.empty_state, text="还没有登记记录", style="Section.Card.TLabel")
+        self.empty_title.pack(pady=(0, 5))
+        self.empty_hint = ttk.Label(self.empty_state, text="从上方选择一份定稿，登记后即可核对。", style="Muted.Card.TLabel")
+        self.empty_hint.pack()
 
-    def _build_action_card(self, parent: ttk.Frame) -> None:
-        card = ttk.LabelFrame(parent, text=" 核对操作 ")
-        card.grid(row=0, column=1, sticky="ew")
+    def _build_verification_card(self, parent: ttk.Frame) -> None:
+        card = ttk.Frame(parent, style="Panel.TFrame", padding=theme.dp(self.root, 24))
+        self.verification_card = card
+        card.grid(row=0, column=1, sticky="new")
         card.grid_columnconfigure(0, weight=1)
-        card.grid_columnconfigure(1, weight=1)
+
+        heading = ttk.Frame(card, style="Card.TFrame")
+        heading.grid(row=0, column=0, sticky="ew")
+        ttk.Label(heading, text="文件核对", style="Section.Card.TLabel").pack(side="left")
+        self.verify_button = ttk.Button(
+            heading, text="核对文件", style="Primary.TButton", command=self._verify_selected_file,
+        )
+        self.verify_button.pack(side="right")
 
         self.selection_label = ttk.Label(
-            card,
-            textvariable=self.selection_var,
-            style="Card.TLabel",
-            wraplength=360,
-            justify="left",
+            card, textvariable=self.selection_var, style="Muted.Card.TLabel", width=1,
         )
-        self.selection_label.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.selection_label.grid(row=1, column=0, sticky="ew", pady=(7, 10))
 
-        self.verify_button = ttk.Button(
-            card,
-            text="核对文件",
-            style="Primary.TButton",
-            command=self._verify_selected_file,
-        )
-        self.verify_button.grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0)
-        )
-        self.history_button = ttk.Button(
-            card, text="查看历史", command=self._open_history
-        )
-        self.history_button.grid(
-            row=2, column=0, sticky="ew", padx=(0, 4), pady=(8, 0)
-        )
-        self.detail_button = ttk.Button(card, text="登记详情", command=self._open_details)
-        self.detail_button.grid(
-            row=2, column=1, sticky="ew", padx=(4, 0), pady=(8, 0)
-        )
-        self.send_button = ttk.Button(
-            card,
-            text="安全发送…",
-            command=self._verify_and_send_selected,
-        )
-        self.send_button.grid(
-            row=3,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            pady=(8, 0),
-        )
-        credential_row = ttk.Frame(card)
-        credential_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        credential_row.grid_columnconfigure(0, weight=1)
-        credential_row.grid_columnconfigure(1, weight=1)
-        self.generate_credential_button = ttk.Button(
-            credential_row,
-            text="生成验证凭证…",
-            command=self._generate_verification_credential,
-        )
-        self.generate_credential_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self.verify_credential_button = ttk.Button(
-            credential_row,
-            text="验证凭证…",
-            command=self._verify_offline_credential,
-        )
-        self.verify_credential_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
-
-        self.action_hint = ttk.Label(
-            card,
-            text="核对会按登记路径重新读取当前文件；每次核对都会追加一条记录。"
-            "“安全发送”会先核对当前文件摘要，再带入 ABE 加密发布。"
-            "验证凭证可脱离本地数据库离线验证文件内容；签名公钥必须另行独立提供。",
-            style="Muted.Card.TLabel",
-            wraplength=360,
-            justify="left",
-        )
-        self.action_hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        card.bind(
-            "<Configure>",
-            lambda event: self._update_wraplength(event, self.selection_label, self.action_hint),
-        )
-
-    def _build_result_card(self, parent: ttk.Frame) -> None:
-        card = ttk.LabelFrame(parent, text=" 核对结果 ")
-        card.grid(row=1, column=1, sticky="nsew", pady=(12, 0))
-        card.grid_columnconfigure(0, weight=1)
-        card.grid_columnconfigure(1, weight=1)
-        card.grid_rowconfigure(1, weight=1)
-
-        self.content_tile = self._make_result_tile(
-            card,
-            title="内容校验",
-            caption="当前文件与登记摘要比较",
-            value_var=self.content_var,
-        )
-        self.content_tile["frame"].grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.signature_tile = self._make_result_tile(
-            card,
-            title="数字签名验证",
-            caption="可信公钥验证当前文件",
-            value_var=self.signature_var,
-        )
-        self.signature_tile["frame"].grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        results = ttk.Frame(card, style="Card.TFrame")
+        results.grid(row=2, column=0, sticky="ew")
+        results.grid_columnconfigure((0, 1), weight=1, uniform="result")
+        self.content_tile = self._make_result_tile(results, "内容校验", self.content_var)
+        self.content_tile["frame"].grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.signature_tile = self._make_result_tile(results, "数字签名验证", self.signature_var)
+        self.signature_tile["frame"].grid(row=0, column=1, sticky="nsew", padx=(4, 0))
 
         self.message_label = tk.Label(
-            card,
-            textvariable=self.message_var,
-            bg=theme.CARD,
-            fg=theme.INK,
-            font=(self.family, 10),
-            justify="left",
-            anchor="nw",
-            wraplength=400,
+            card, textvariable=self.message_var, bg=theme.CARD, fg=theme.INK,
+            font=(self.family, 10), justify="left", anchor="nw", wraplength=290,
+            padx=0, pady=0,
         )
-        self.message_label.grid(
-            row=1, column=0, columnspan=2, sticky="new", padx=2, pady=(10, 0)
-        )
-        ttk.Label(
-            card,
-            textvariable=self.meta_var,
-            style="Muted.Card.TLabel",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=2, pady=(6, 0))
-
+        self.message_label.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         card.bind(
             "<Configure>",
-            lambda event: self.message_label.configure(
-                wraplength=max(220, event.width - 40)
-            ),
+            lambda event: self.message_label.configure(wraplength=max(1, event.width - theme.dp(self.root, 48))),
+        )
+        ttk.Label(card, textvariable=self.meta_var, style="Muted.Card.TLabel", width=1).grid(
+            row=4, column=0, sticky="ew", pady=(4, 0)
+        )
+
+        ttk.Separator(card).grid(row=5, column=0, sticky="ew", pady=(10, 10))
+        actions = ttk.Frame(card, style="Card.TFrame")
+        actions.grid(row=6, column=0, sticky="ew")
+        actions.grid_columnconfigure((0, 1), weight=1, uniform="action")
+        self.history_button = ttk.Button(actions, text="查看历史", command=self._open_history)
+        self.detail_button = ttk.Button(actions, text="登记详情", command=self._open_details)
+        self.send_button = ttk.Button(
+            actions, text="安全发送…", command=self._verify_and_send_selected,
+        )
+        self.generate_credential_button = ttk.Button(
+            actions, text="生成验证凭证…", command=self._generate_verification_credential,
+        )
+        self.history_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.detail_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.send_button.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(7, 0))
+        self.generate_credential_button.grid(
+            row=1, column=1, sticky="ew", padx=(4, 0), pady=(7, 0)
         )
 
     def _make_result_tile(
-        self,
-        parent: tk.Misc,
-        *,
-        title: str,
-        caption: str,
-        value_var: tk.StringVar,
-    ) -> dict[str, tk.Widget]:
-        frame = tk.Frame(
-            parent,
-            bg=theme.NEUTRAL_BG,
-            highlightthickness=1,
-            highlightbackground=theme.BORDER,
-        )
-        frame.grid_columnconfigure(0, weight=1)
+        self, parent: tk.Misc, title: str, value_var: tk.StringVar
+    ) -> dict[str, Any]:
+        frame = tk.Frame(parent, bg=theme.NEUTRAL_BG)
+        frame.grid_columnconfigure(1, weight=1)
+        stripe = tk.Frame(frame, bg=theme.BORDER, width=3)
+        stripe.grid(row=0, column=0, rowspan=2, sticky="ns")
         title_label = tk.Label(
-            frame,
-            text=title,
-            bg=theme.NEUTRAL_BG,
-            fg=theme.MUTED,
-            font=(self.family, 9),
-            anchor="w",
+            frame, text=title, bg=theme.NEUTRAL_BG, fg=theme.MUTED,
+            font=(self.family, 9), anchor="w", padx=0, pady=0,
         )
-        title_label.grid(row=0, column=0, sticky="w", padx=12, pady=(9, 2))
+        title_label.grid(row=0, column=1, sticky="ew", padx=10, pady=(9, 4))
         value_label = tk.Label(
-            frame,
-            textvariable=value_var,
-            bg=theme.NEUTRAL_BG,
-            fg=theme.MUTED,
-            font=(self.family, 16, "bold"),
-            anchor="w",
+            frame, textvariable=value_var, bg=theme.NEUTRAL_BG, fg=theme.MUTED,
+            font=(self.family, 15, "bold"), anchor="w", padx=0, pady=0,
         )
-        value_label.grid(row=1, column=0, sticky="w", padx=12)
-        caption_label = tk.Label(
-            frame,
-            text=caption,
-            bg=theme.NEUTRAL_BG,
-            fg=theme.MUTED,
-            font=(self.family, 8),
-            anchor="w",
-        )
-        caption_label.grid(row=2, column=0, sticky="w", padx=12, pady=(2, 9))
+        value_label.grid(row=1, column=1, sticky="ew", padx=10, pady=(0, 10))
         return {
             "frame": frame,
+            "stripe": stripe,
             "title": title_label,
             "value": value_label,
-            "caption": caption_label,
             "value_var": value_var,
         }
+
+    def _build_status_bar(self) -> None:
+        footer = self.shell.footer
+        footer.grid_columnconfigure(0, weight=1)
+        status = ttk.Label(
+            footer, textvariable=self.status_var, style="StatusBar.TLabel", width=1,
+        )
+        status.grid(row=0, column=0, sticky="ew")
+        status.bind(
+            "<Configure>", lambda event: status.configure(wraplength=max(1, event.width))
+        )
+        ttk.Label(footer, text="数据目录", style="StatusBar.TLabel").grid(
+            row=0, column=1, padx=(12, 6)
+        )
+        data_path = ttk.Entry(footer, width=16, style="Status.TEntry")
+        data_path.insert(0, str(self.app.paths.data_dir))
+        data_path.state(["readonly"])
+        data_path.grid(row=0, column=2)
 
     # --------------------------------------------------------------- 列表操作
 
@@ -443,46 +303,48 @@ class MainWindow:
             self._show_unexpected("读取登记列表", exc)
             records = []
 
-        self._registrations.clear()
+        self._registrations = {str(record.id): record for record in records}
+        if select_id is not None and self.search_var.get():
+            self.search_var.set("")
+        self._display_registrations(select_id)
+
+    def _display_registrations(self, select_id: int | None = None) -> None:
+        prior = self.tree.selection()
+        query = self.search_var.get().strip().casefold()
+        visible = [(iid, record) for iid, record in self._registrations.items()
+                   if not query or query in " ".join(map(str, (record.id, record.file_name,
+                                                               record.file_path, record.registered_at))).casefold()]
         self.tree.delete(*self.tree.get_children())
-        for record in records:
-            iid = str(record.id)
-            self._registrations[iid] = record
-            self.tree.insert(
-                "",
-                "end",
-                iid=iid,
-                values=(
-                    record.id,
-                    record.file_name,
-                    record.file_path,
-                    record.registered_at,
-                ),
-            )
-
-        if records:
-            self.empty_label.grid_remove()
+        for index, (iid, record) in enumerate(visible):
+            self.tree.insert("", "end", iid=iid,
+                values=(record.id, record.file_name, record.file_path, record.registered_at),
+                tags=("stripe",) if index % 2 else ())
+        self.count_var.set(f"{len(visible)} / {len(self._registrations)} 条登记" if query
+                           else f"{len(visible)} 条登记")
+        if visible:
+            self.empty_state.place_forget()
         else:
-            self.empty_label.grid()
-
-        if select_id is not None and str(select_id) in self._registrations:
-            iid = str(select_id)
+            self.empty_title.configure(text="没有匹配记录" if query else "还没有登记记录")
+            self.empty_hint.configure(text="尝试更换搜索词。" if query else "从上方选择一份定稿，登记后即可核对。")
+            self.empty_state.place(relx=0.5, rely=0.45, anchor="center")
+        iid = str(select_id) if select_id is not None else (prior[0] if prior else "")
+        if iid and self.tree.exists(iid):
             self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.see(iid)
-            self._on_tree_select()
-        elif not self.tree.selection():
-            self.selection_var.set("未选择登记记录")
-            self._reset_results()
-        self._update_selection_actions()
+        self._on_tree_select()
 
     def _update_selection_actions(self) -> None:
-        if self.send_button is None:
-            return
-        if self._busy or self._selected_registration() is None:
-            self.send_button.state(["disabled"])
-        else:
-            self.send_button.state(["!disabled"])
+        unavailable = self._busy or self._selected_registration() is None
+        state = "disabled" if unavailable else "!disabled"
+        for button in (
+            self.verify_button,
+            self.history_button,
+            self.detail_button,
+            self.send_button,
+            self.generate_credential_button,
+        ):
+            button.state([state])
 
     def _selected_registration(self) -> Registration | None:
         selection = self.tree.selection()
@@ -640,7 +502,7 @@ class MainWindow:
 
     def _style_result_tile(
         self,
-        tile: dict[str, tk.Widget],
+        tile: dict[str, Any],
         result: str,
     ) -> None:
         if result in ("一致", "通过"):
@@ -653,22 +515,18 @@ class MainWindow:
             background, foreground = theme.NEUTRAL_BG, theme.MUTED
 
         tile["value_var"].set(result)
-        frame = tile["frame"]
-        frame.configure(bg=background)
-        frame.configure(
-            highlightbackground=theme.BORDER if result == "尚未核对" else foreground
-        )
+        tile["frame"].configure(bg=background)
+        tile["stripe"].configure(bg=theme.BORDER if result == "尚未核对" else foreground)
         tile["title"].configure(bg=background)
         tile["value"].configure(bg=background, fg=foreground)
-        tile["caption"].configure(bg=background)
 
     def _reset_results(self) -> None:
         self._style_result_tile(self.content_tile, "尚未核对")
         self._style_result_tile(self.signature_tile, "尚未核对")
         if self._selected_registration() is None:
-            self.message_var.set("请先选择登记记录，再点击“核对文件”。")
+            self.message_var.set("从左侧选择一条登记记录。")
         else:
-            self.message_var.set("已选择登记记录，点击“核对文件”开始核对。")
+            self.message_var.set("核对时将重新读取登记路径下的文件。")
         self.message_label.configure(fg=theme.INK)
         self.meta_var.set("")
 
@@ -1078,10 +936,11 @@ class MainWindow:
             text = "签名私钥状态异常（核对仍可用）"
         else:
             text = "签名密钥尚未初始化"
-        self.key_label.configure(text=text)
+        color = theme.MUTED if state == SigningKeyState.READY else theme.WARN_FG
+        self.key_label.configure(text=text, foreground=color)
 
     def _update_status(self, message: str) -> None:
-        self.status_var.set(f"{message}    数据目录：{self.app.paths.data_dir}")
+        self.status_var.set(message)
 
     def _run_background(
         self,
@@ -1165,6 +1024,7 @@ class MainWindow:
 
     def _set_busy(self, busy: bool) -> None:
         self.root.configure(cursor="watch" if busy else "")
+        self.shell.search_entry.state(["disabled" if busy else "!disabled"])
         if busy:
             for button in (
                 self.select_button,
@@ -1186,14 +1046,7 @@ class MainWindow:
                 self.register_button.state(["disabled"])
             else:
                 self.register_button.state(["!disabled"])
-            for button in (
-                self.verify_button,
-                self.history_button,
-                self.detail_button,
-                self.generate_credential_button,
-                self.verify_credential_button,
-            ):
-                button.state(["!disabled"])
+            self.verify_credential_button.state(["!disabled"])
             self.abe_button.configure(state="normal")
             self.workbench_button.configure(state="normal")
             self.export_public_key_button.configure(state="normal")
@@ -1210,11 +1063,6 @@ class MainWindow:
             f"{action}未完成：发生意外错误。\n\n{type(exc).__name__}: {exc}",
             parent=self.root,
         )
-
-    @staticmethod
-    def _update_wraplength(event: tk.Event, *labels: ttk.Label) -> None:
-        for label in labels:
-            label.configure(wraplength=max(220, event.width - 36))
 
 
 def run(paths: AppPaths | None = None) -> int:

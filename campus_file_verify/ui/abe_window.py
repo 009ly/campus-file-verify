@@ -21,20 +21,13 @@ from .. import receipts as receipts_module
 from ..crypto import sha256_file
 from ..errors import AppError
 from . import theme
+from .shell import AppShell, ScrollableContent
 
 ProgressCallback = Callable[[str, int, int], None]
 TaskCallback = Callable[[ProgressCallback], Any]
 
 _UNRESTRICTED_BASE = "不限"
 _NO_VALUE_BASE = "（不提供）"
-
-
-def _center(window: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
-    parent.update_idletasks()
-    window.update_idletasks()
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
-    window.geometry(f"{width}x{height}+{x}+{y}")
 
 
 class AbeWindow:
@@ -72,8 +65,7 @@ class AbeWindow:
         self.top.title("ABE 安全分发")
         self.top.configure(bg=theme.BG)
         self.top.transient(parent)
-        _center(self.top, parent, 1280, 900)
-        self.top.minsize(960, 680)
+        theme.size_window(self.top, (1280, 780), (620, 500), parent=parent)
         self.family = theme.setup_styles(self.top)
         self.top.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -156,40 +148,20 @@ class AbeWindow:
     # --------------------------------------------------------------- 布局
 
     def _make_scroll_tab(self, title: str) -> ttk.Frame:
-        """创建一个带纵向滚动条的页签内容区，返回内部内容 frame。"""
         page = ttk.Frame(self.notebook)
         page.grid_rowconfigure(0, weight=1)
         page.grid_columnconfigure(0, weight=1)
-        canvas = tk.Canvas(
-            page,
-            bg=theme.BG,
-            highlightthickness=0,
-            borderwidth=0,
-        )
-        scrollbar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        content = ttk.Frame(canvas, padding=(14, 12))
-        window_id = canvas.create_window((0, 0), window=content, anchor="nw")
-
-        def update_scrollregion(_event: object = None) -> None:
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        def match_width(event: object) -> None:
-            canvas.itemconfigure(window_id, width=getattr(event, "width", 0))
-
-        content.bind("<Configure>", update_scrollregion)
-        canvas.bind("<Configure>", match_width)
+        scroll = ScrollableContent(page)
+        scroll.grid(row=0, column=0, sticky="nsew")
         self.notebook.add(page, text=title)
-        return content
+        return scroll.body
 
     def _build_ui(self) -> None:
-        self.top.grid_rowconfigure(0, weight=1)
-        self.top.grid_columnconfigure(0, weight=1)
-
-        self.notebook = ttk.Notebook(self.top)
-        self.notebook.grid(row=0, column=0, sticky="nsew", padx=14, pady=(14, 6))
+        self.shell = AppShell(self.top, "ABE 安全分发 / 属性权威")
+        self.shell.add_item("back", "返回文件核对", "file", self._on_close)
+        self.shell.add_divider()
+        self.notebook = ttk.Notebook(self.shell.content, style="Content.TNotebook")
+        self.notebook.grid(row=0, column=0, sticky="nsew")
 
         self._build_authority_tab()
         self._build_sender_tab()
@@ -197,22 +169,27 @@ class AbeWindow:
         self._build_trust_tab()
         self._build_history_tab()
         self._build_settings_tab()
+        icons = ("shield", "send", "download", "key", "history", "settings")
+        for index, (page, icon) in enumerate(zip(self.notebook.tabs(), icons)):
+            title = self.notebook.tab(page, "text")
+            self.shell.add_item(str(index), title, icon, lambda i=index: self.notebook.select(i))
+        self.notebook.bind("<<NotebookTabChanged>>", self._sync_navigation)
+        self._sync_navigation()
 
-        status_frame = ttk.Frame(self.top, padding=(14, 2, 14, 10))
-        status_frame.grid(row=1, column=0, sticky="ew")
-        status_frame.grid_columnconfigure(0, weight=1)
-        ttk.Label(
-            status_frame,
-            textvariable=self.status_var,
-            style="StatusBar.TLabel",
-        ).grid(row=0, column=0, sticky="w")
-        self.progress_bar = ttk.Progressbar(
-            status_frame,
-            mode="determinate",
-            maximum=1,
-            length=220,
-        )
-        self.progress_bar.grid(row=0, column=1, sticky="e", padx=(10, 0))
+        status_frame = self.shell.footer
+        status = ttk.Label(status_frame, textvariable=self.status_var,
+                           style="StatusBar.TLabel", width=1)
+        status.grid(row=0, column=0, sticky="ew")
+        status.bind("<Configure>", lambda event: status.configure(wraplength=max(1, event.width)))
+        self.progress_bar = ttk.Progressbar(status_frame, mode="determinate", maximum=1,
+                                            length=theme.dp(self.top, 160))
+        self.progress_bar.grid(row=0, column=1, sticky="e", padx=(theme.dp(self.top, 10), 0))
+
+    def _sync_navigation(self, _event=None) -> None:
+        page = self.notebook.select()
+        if page:
+            self.shell.set_active(str(self.notebook.index(page)),
+                                  "ABE 安全分发 / " + self.notebook.tab(page, "text"))
 
     # ----------------------------------------------------------- 属性权威
 
@@ -221,7 +198,7 @@ class AbeWindow:
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(2, weight=1)
 
-        status_card = ttk.LabelFrame(tab, text=" 系统状态与初始化 ", padding=(12, 10))
+        status_card = ttk.LabelFrame(tab, text=" 系统状态与初始化 ", padding=theme.dp(self.top, 24))
         status_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         status_card.grid_columnconfigure(1, weight=1)
 
@@ -308,7 +285,7 @@ class AbeWindow:
             style="Muted.Card.TLabel",
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
-        issue_card = ttk.LabelFrame(tab, text=" 接收者签发 ", padding=(12, 10))
+        issue_card = ttk.LabelFrame(tab, text=" 接收者签发 ", padding=theme.dp(self.top, 24))
         issue_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         issue_card.grid_columnconfigure(1, weight=1)
         ttk.Label(issue_card, text="接收者伪标识：", style="Card.TLabel").grid(
@@ -360,7 +337,7 @@ class AbeWindow:
             justify="left",
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        issued_card = ttk.LabelFrame(tab, text=" 已签发密钥（仅元数据） ", padding=(10, 8))
+        issued_card = ttk.LabelFrame(tab, text=" 已签发密钥（仅元数据） ", padding=theme.dp(self.top, 24))
         issued_card.grid(row=2, column=0, sticky="nsew")
         issued_card.grid_rowconfigure(0, weight=1)
         issued_card.grid_columnconfigure(0, weight=1)
@@ -405,6 +382,9 @@ class AbeWindow:
         )
         issued_scroll.grid(row=0, column=1, sticky="ns")
         self.issued_tree.configure(yscrollcommand=issued_scroll.set)
+        horizontal = ttk.Scrollbar(self.issued_tree.master, orient="horizontal", command=self.issued_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.issued_tree.configure(xscrollcommand=horizontal.set)
         ttk.Label(
             issued_card,
             text="签发记录不保存属性值或密钥分量明文；旧密钥在重签发后仍然有效（首版不支持动态撤销）。",
@@ -417,104 +397,121 @@ class AbeWindow:
 
     def _build_sender_tab(self) -> None:
         tab = self._make_scroll_tab("加密发布")
-        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_columnconfigure(0, weight=3)
+        tab.grid_columnconfigure(1, weight=2)
         self.sender_tab = tab
 
-        ttk.Label(
+        context = ttk.Label(
             tab,
             textvariable=self.sender_context_var,
             style="DialogMeta.TLabel",
-            wraplength=900,
             justify="left",
-        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+            width=1,
+        )
+        context.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        context.bind(
+            "<Configure>", lambda event: context.configure(wraplength=max(1, event.width))
+        )
 
-        file_card = ttk.LabelFrame(tab, text=" 选择文件 ", padding=(12, 10))
-        file_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        file_card = ttk.Frame(tab, style="Panel.TFrame", padding=theme.dp(self.top, 24))
+        file_card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         file_card.grid_columnconfigure(0, weight=1)
+        ttk.Label(file_card, text="发布文件", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
         self.sender_file_entry = ttk.Entry(
             file_card, textvariable=self.sender_file_var, state="readonly"
         )
-        self.sender_file_entry.grid(row=0, column=0, sticky="ew")
+        self.sender_file_entry.grid(row=1, column=0, sticky="ew")
         self.choose_sender_file_button = ttk.Button(
             file_card,
             text="选择文件…",
             command=self._choose_sender_file,
         )
-        self.choose_sender_file_button.grid(row=0, column=1, padx=(8, 0))
+        self.choose_sender_file_button.grid(row=1, column=1, padx=(8, 0))
         ttk.Label(
             file_card,
             textvariable=self.sender_source_var,
             style="Muted.Card.TLabel",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(file_card, text="公开显示名（可选）", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(12, 4)
+        )
+        ttk.Entry(file_card, textvariable=self.public_name_var).grid(
+            row=4, column=0, columnspan=2, sticky="ew"
+        )
         ttk.Label(
             file_card,
-            text=(
-                "公开显示名（可选，留空则使用原文件名；填写后仅显示名公开，"
-                "原文件名只保存在加密清单中）："
-            ),
+            text="留空时公开原文件名。填写显示名后，原文件名仅写入加密清单。",
             style="Muted.Card.TLabel",
-            wraplength=900,
-            justify="left",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Entry(file_card, textvariable=self.public_name_var).grid(
-            row=3,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            pady=(4, 0),
-        )
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(5, 0))
 
-        condition_card = ttk.LabelFrame(tab, text=" 发送条件 ", padding=(12, 10))
-        condition_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        condition_card = ttk.Frame(tab, style="Panel.TFrame", padding=theme.dp(self.top, 24))
+        condition_card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, theme.dp(self.top, 16)))
         condition_card.grid_columnconfigure(0, weight=1)
-        ttk.Label(
+        ttk.Label(condition_card, text="发送条件", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 7)
+        )
+        condition_hint = ttk.Label(
             condition_card,
-            text="每个属性维度选择一个具体值或“不限”；未限制的维度不出现在公开属性名称中。",
+            text="为各属性选择具体值或“不限”。公开列表仅显示已限制的属性名称。",
             style="Muted.Card.TLabel",
-            wraplength=900,
+            wraplength=360,
             justify="left",
-        ).grid(row=0, column=0, sticky="w")
+        )
+        condition_hint.grid(row=1, column=0, sticky="w")
         self.sender_conditions_frame = ttk.Frame(condition_card, style="Card.TFrame")
-        self.sender_conditions_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.sender_conditions_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         self.sender_conditions_frame.grid_columnconfigure(1, weight=1)
-        ttk.Label(
+        condition_preview = ttk.Label(
             condition_card,
             textvariable=self.sender_preview_var,
             style="Card.TLabel",
-            wraplength=900,
+            wraplength=360,
             justify="left",
-        ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+        )
+        condition_preview.grid(row=3, column=0, sticky="w", pady=(8, 0))
 
-        distribution_card = ttk.LabelFrame(tab, text=" 分发目录 ", padding=(12, 10))
-        distribution_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        def wrap_conditions(event: tk.Event) -> None:
+            for label in (condition_hint, condition_preview):
+                label.configure(wraplength=max(1, event.width - 34))
+
+        condition_card.bind("<Configure>", wrap_conditions)
+
+        distribution_card = ttk.Frame(tab, style="Panel.TFrame", padding=theme.dp(self.top, 24))
+        distribution_card.grid(row=3, column=0, columnspan=2, sticky="ew",
+                               pady=(0, theme.dp(self.top, 16)))
         distribution_card.grid_columnconfigure(0, weight=1)
+        ttk.Label(distribution_card, text="分发目录", style="Section.Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
         ttk.Entry(
             distribution_card,
             textvariable=self.distribution_var,
             state="readonly",
-        ).grid(row=0, column=0, sticky="ew")
+        ).grid(row=1, column=0, sticky="ew")
         self.sender_choose_dist_button = ttk.Button(
             distribution_card,
             text="选择目录…",
             command=self._choose_distribution_dir,
         )
-        self.sender_choose_dist_button.grid(row=0, column=1, padx=(8, 0))
+        self.sender_choose_dist_button.grid(row=1, column=1, padx=(8, 0))
 
         action_row = ttk.Frame(tab)
-        action_row.grid(row=4, column=0, sticky="ew")
-        action_row.grid_columnconfigure(1, weight=1)
+        action_row.grid(row=4, column=0, columnspan=2, sticky="ew")
+        action_row.grid_columnconfigure(0, weight=1)
         self.sender_publish_button = ttk.Button(
             action_row,
             text="加密发布",
             style="Primary.TButton",
             command=self._publish,
         )
-        self.sender_publish_button.grid(row=0, column=0, sticky="w")
+        self.sender_publish_button.grid(row=0, column=1, sticky="e")
         ttk.Label(
             action_row,
-            text="加密在本机完成；原文件不会被修改或复制到分发目录。",
+            text="加密在本机完成，分发目录用于存放生成的密文包。",
             style="Muted.TLabel",
-        ).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ).grid(row=0, column=0, sticky="e", padx=(0, 10))
 
     # ----------------------------------------------------------- 领取解密
 
@@ -523,7 +520,7 @@ class AbeWindow:
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(2, weight=1)
 
-        key_card = ttk.LabelFrame(tab, text=" 接收者密钥 ", padding=(12, 10))
+        key_card = ttk.LabelFrame(tab, text=" 接收者密钥 ", padding=theme.dp(self.top, 24))
         key_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         key_card.grid_columnconfigure(1, weight=1)
         ttk.Label(key_card, text="密钥文件：", style="Card.TLabel").grid(
@@ -563,7 +560,7 @@ class AbeWindow:
             justify="left",
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
-        distribution_card = ttk.LabelFrame(tab, text=" 分发目录 ", padding=(12, 10))
+        distribution_card = ttk.LabelFrame(tab, text=" 分发目录 ", padding=theme.dp(self.top, 24))
         distribution_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         distribution_card.grid_columnconfigure(0, weight=1)
         ttk.Entry(
@@ -582,9 +579,10 @@ class AbeWindow:
             text="严格签名模式：拒绝旧版未签名包和未信任签名者",
             variable=self.require_signed_var,
             command=self._toggle_require_signed,
+            style="Card.TCheckbutton",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        package_card = ttk.LabelFrame(tab, text=" 公开列表 ", padding=(12, 8))
+        package_card = ttk.LabelFrame(tab, text=" 公开列表 ", padding=theme.dp(self.top, 24))
         package_card.grid(row=2, column=0, sticky="nsew", pady=(0, 10))
         package_card.grid_rowconfigure(1, weight=1)
         package_card.grid_columnconfigure(0, weight=1)
@@ -594,28 +592,28 @@ class AbeWindow:
         ttk.Label(
             top_row,
             textvariable=self.package_status_var,
-            style="Muted.Card.TLabel",
-        ).grid(row=0, column=0, sticky="w")
+            style="Muted.Card.TLabel", width=1,
+        ).grid(row=0, column=0, columnspan=3, sticky="ew")
         self.recipient_import_package_button = ttk.Button(
             top_row,
             text="导入密文包…",
             command=self._import_packages,
         )
-        self.recipient_import_package_button.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        self.recipient_import_package_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.recipient_export_package_button = ttk.Button(
             top_row,
             text="导出所选…",
             command=self._export_selected_package,
         )
         self.recipient_export_package_button.grid(
-            row=0, column=2, sticky="e", padx=(8, 0)
+            row=1, column=1, sticky="e", padx=(8, 0), pady=(8, 0)
         )
         self.recipient_refresh_button = ttk.Button(
             top_row,
             text="刷新公开列表",
             command=self._refresh_packages,
         )
-        self.recipient_refresh_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
+        self.recipient_refresh_button.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=(8, 0))
         tree_frame = ttk.Frame(package_card, style="Card.TFrame")
         tree_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
         tree_frame.grid_rowconfigure(0, weight=1)
@@ -655,6 +653,9 @@ class AbeWindow:
         )
         package_scroll.grid(row=0, column=1, sticky="ns")
         self.package_tree.configure(yscrollcommand=package_scroll.set)
+        horizontal = ttk.Scrollbar(self.package_tree.master, orient="horizontal", command=self.package_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.package_tree.configure(xscrollcommand=horizontal.set)
         self.package_tree.bind("<<TreeviewSelect>>", self._on_package_select)
 
         action_row = ttk.Frame(tab)
@@ -679,28 +680,28 @@ class AbeWindow:
         ttk.Label(
             followup,
             textvariable=self.received_result_var,
-            style="Muted.TLabel",
+            style="Muted.TLabel", width=1,
             wraplength=760,
             justify="left",
-        ).grid(row=0, column=0, sticky="w")
+        ).grid(row=0, column=0, columnspan=3, sticky="ew")
         self.register_receipt_button = ttk.Button(
             followup,
             text="验证并登记…",
             command=self._register_decrypted_file,
         )
-        self.register_receipt_button.grid(row=0, column=1, padx=(8, 0))
+        self.register_receipt_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.open_location_button = ttk.Button(
             followup,
             text="打开文件位置",
             command=self._open_decrypted_location,
         )
-        self.open_location_button.grid(row=0, column=2, padx=(8, 0))
+        self.open_location_button.grid(row=1, column=1, padx=(8, 0), pady=(8, 0))
         self.receipt_button = ttk.Button(
             followup,
             text="生成签收回执…",
             command=self._issue_receipt,
         )
-        self.receipt_button.grid(row=0, column=3, padx=(8, 0))
+        self.receipt_button.grid(row=1, column=2, padx=(8, 0), pady=(8, 0))
         ttk.Label(
             followup,
             text=(
@@ -710,7 +711,7 @@ class AbeWindow:
             style="Muted.TLabel",
             wraplength=760,
             justify="left",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     # ----------------------------------------------------------- 可信公钥
 
@@ -740,7 +741,7 @@ class AbeWindow:
             justify="left",
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
-        tree_card = ttk.LabelFrame(tab, text=" 已登记可信公钥 ", padding=(12, 8))
+        tree_card = ttk.LabelFrame(tab, text=" 已登记可信公钥 ", padding=theme.dp(self.top, 24))
         tree_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
         tree_card.grid_columnconfigure(0, weight=1)
         top_row = ttk.Frame(tree_card, style="Card.TFrame")
@@ -804,6 +805,9 @@ class AbeWindow:
         )
         trust_scroll.grid(row=0, column=1, sticky="ns")
         self.trust_tree.configure(yscrollcommand=trust_scroll.set)
+        horizontal = ttk.Scrollbar(self.trust_tree.master, orient="horizontal", command=self.trust_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.trust_tree.configure(xscrollcommand=horizontal.set)
         self.trust_tree.bind("<<TreeviewSelect>>", self._on_trust_select)
 
         import_row = ttk.Frame(tab)
@@ -826,7 +830,8 @@ class AbeWindow:
             command=lambda: self._import_trusted_key("recipient"),
         )
         self.import_recipient_public_button.grid(row=0, column=2, padx=(8, 0))
-        ttk.Label(
+        # 最小窗口宽度下把说明移到按钮下方，避免文字列超出可滚动区域。
+        self.trust_import_note = ttk.Label(
             import_row,
             text=(
                 "接收者签收公钥须从接收者另行交付的公钥文件导入；"
@@ -835,9 +840,12 @@ class AbeWindow:
             style="Muted.TLabel",
             wraplength=430,
             justify="left",
-        ).grid(row=0, column=3, sticky="w", padx=(10, 0))
+        )
+        self.trust_import_note.grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(6, 0)
+        )
 
-        signed_card = ttk.LabelFrame(tab, text=" AA 公开参数签名与导入 ", padding=(12, 10))
+        signed_card = ttk.LabelFrame(tab, text=" AA 公开参数签名与导入 ", padding=theme.dp(self.top, 24))
         signed_card.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         self.export_aa_public_button = ttk.Button(
             signed_card,
@@ -883,7 +891,7 @@ class AbeWindow:
             wraplength=920,
             justify="left",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        card = ttk.LabelFrame(tab, text=" 本机分发记录 ", padding=(12, 8))
+        card = ttk.LabelFrame(tab, text=" 本机分发记录 ", padding=theme.dp(self.top, 24))
         card.grid(row=1, column=0, sticky="nsew")
         card.grid_columnconfigure(0, weight=1)
         top_row = ttk.Frame(card, style="Card.TFrame")
@@ -952,8 +960,11 @@ class AbeWindow:
         )
         history_scroll.grid(row=0, column=1, sticky="ns")
         self.history_tree.configure(yscrollcommand=history_scroll.set)
+        horizontal = ttk.Scrollbar(self.history_tree.master, orient="horizontal", command=self.history_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.history_tree.configure(xscrollcommand=horizontal.set)
 
-        receipts_card = ttk.LabelFrame(tab, text=" 已验证的签收回执 ", padding=(12, 8))
+        receipts_card = ttk.LabelFrame(tab, text=" 已验证的签收回执 ", padding=theme.dp(self.top, 24))
         receipts_card.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
         receipts_card.grid_columnconfigure(0, weight=1)
         ttk.Label(
@@ -1009,6 +1020,9 @@ class AbeWindow:
         )
         receipt_scroll.grid(row=0, column=1, sticky="ns")
         self.receipt_tree.configure(yscrollcommand=receipt_scroll.set)
+        horizontal = ttk.Scrollbar(self.receipt_tree.master, orient="horizontal", command=self.receipt_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.receipt_tree.configure(xscrollcommand=horizontal.set)
 
     # --------------------------------------------------------- 设置与帮助
 
@@ -1017,7 +1031,7 @@ class AbeWindow:
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(2, weight=1)
 
-        distribution_card = ttk.LabelFrame(tab, text=" 共享分发目录 ", padding=(12, 10))
+        distribution_card = ttk.LabelFrame(tab, text=" 共享分发目录 ", padding=theme.dp(self.top, 24))
         distribution_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         distribution_card.grid_columnconfigure(0, weight=1)
         ttk.Entry(
@@ -1037,7 +1051,7 @@ class AbeWindow:
             style="Muted.Card.TLabel",
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        info_card = ttk.LabelFrame(tab, text=" ABE 数据与公开参数 ", padding=(12, 10))
+        info_card = ttk.LabelFrame(tab, text=" ABE 数据与公开参数 ", padding=theme.dp(self.top, 24))
         info_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         info_card.grid_columnconfigure(1, weight=1)
         info_rows = (
@@ -1110,7 +1124,7 @@ class AbeWindow:
             justify="left",
         ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
-        help_card = ttk.LabelFrame(tab, text=" 已知限制与安全提醒 ", padding=(12, 10))
+        help_card = ttk.LabelFrame(tab, text=" 已知限制与安全提醒 ", padding=theme.dp(self.top, 24))
         help_card.grid(row=2, column=0, sticky="nsew")
         help_card.grid_rowconfigure(0, weight=1)
         help_card.grid_columnconfigure(0, weight=1)
@@ -3209,7 +3223,7 @@ class AbeWindow:
         dialog.title("ABE 本地审计记录（只读）")
         dialog.configure(bg=theme.BG)
         dialog.transient(self.top)
-        _center(dialog, self.top, 860, 520)
+        theme.size_window(dialog, (860, 520), (620, 380), parent=self.top)
         ttk.Label(
             dialog,
             text="本地审计记录（只读）。仅包含事件、结果类别和包 ID，不含文件内容、属性值、密钥或口令。",

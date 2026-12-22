@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 import tkinter as tk
@@ -51,6 +52,8 @@ def tk_root(tk_session: tk.Tk):
     for child in list(tk_session.winfo_children()):
         child.destroy()
     tk_session.update_idletasks()
+    # 在界面线程释放已关闭窗口的 Tk 对象，避免下一项的工作线程触发回收。
+    gc.collect()
 
 
 def test_main_window_lists_records_and_displays_results(
@@ -75,6 +78,53 @@ def test_main_window_lists_records_and_displays_results(
     assert window.signature_var.get() == "通过"
     assert "签名验证通过" in window.message_var.get()
     assert window.meta_var.get().startswith("核对时间：")
+
+
+def test_sidebar_search_filters_only_the_displayed_records(
+    application: Application, sample_file, tk_root: tk.Tk
+) -> None:
+    record = application.registration_service.register_file(sample_file)
+    window = MainWindow(tk_root, application)
+    assert window.shell._items["verify"].instate(["selected"])
+    window.search_var.set("no-such-file-9cfd7a")
+    assert not window.tree.get_children()
+    assert window.verify_button.instate(["disabled"])
+    assert str(record.id) in window._registrations
+    window.search_var.set(record.file_name.upper())
+    assert window.tree.get_children() == (str(record.id),)
+    window._load_registrations(select_id=record.id)
+    assert window.search_var.get() == ""
+    assert window.tree.selection() == (str(record.id),)
+
+
+def test_sidebar_responsive_modes_and_fixed_toolbar(
+    application: Application, tk_root: tk.Tk
+) -> None:
+    window = MainWindow(tk_root, application)
+    shell = window.shell
+    for logical_width, mode in ((1280, "expanded"), (900, "compact"), (700, "drawer")):
+        shell._layout(theme.dp(tk_root, logical_width))
+        assert shell._mode == mode
+        assert shell.toolbar.winfo_manager() == "grid"
+        assert shell.content.winfo_manager() == "grid"
+        if mode == "drawer":
+            assert not shell.rail.winfo_manager()
+        else:
+            assert shell.rail.winfo_manager() == "grid"
+            expected = theme.RAIL_WIDTH if mode == "expanded" else theme.RAIL_COLLAPSED_WIDTH
+            assert int(shell.rail.cget("width")) == theme.dp(tk_root, expected)
+
+
+def test_abe_sidebar_switches_existing_notebook_pages(
+    application: Application, tk_root: tk.Tk
+) -> None:
+    window = AbeWindow(tk_root, application.abe)
+    for index in range(6):
+        window.shell._items[str(index)].invoke()
+        window._sync_navigation()
+        assert window.notebook.index(window.notebook.select()) == index
+        assert window.shell._items[str(index)].instate(["selected"])
+        assert window.notebook.tab(index, "text") in window.shell.breadcrumb_var.get()
 
 
 def test_history_and_detail_dialogs_open(
@@ -142,6 +192,18 @@ def test_abe_initialized_window_builds_controls_and_public_list_columns(
     assert len(window._recipient_attribute_vars) == 4
     assert window.init_button.instate(["disabled"])
     assert not window.sender_publish_button.instate(["disabled"])
+
+    # 620px 最小窗口下，可信公钥导入说明必须位于按钮下方且不超过内容宽度，
+    # 否则 200% DPI 时这列说明会被滚动区域裁切。
+    import_note = window.trust_import_note
+    assert int(import_note.grid_info()["row"]) == 1
+    minimum_width = window.top.minsize()[0]
+    available_width = (
+        minimum_width
+        - theme.dp(tk_root, theme.PAGE_PADDING * 2)
+        - theme.dp(tk_root, 16)
+    )
+    assert import_note.master.winfo_reqwidth() <= available_width
 
     package = PackageInfo(
         path=Path("demo.cfvabe"),
@@ -773,7 +835,7 @@ def test_main_window_opens_workbench_and_lists_versions(
     values = workbench.version_tree.item(selected[0], "values")
     assert values[0] == "v2"
     assert values[2] == second.digest
-    assert "SHA-256" in workbench.details_var.get()
+    assert f"SHA-256：{second.digest}" in workbench.details_text.get("1.0", "end-1c")
     assert first.id != second.id
 
     workbench._on_close()
